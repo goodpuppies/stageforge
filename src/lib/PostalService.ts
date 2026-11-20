@@ -101,6 +101,7 @@ export class PostalService {
   private readonly linkCarriers = new Map<string, LinkCarrierKind>();
   private readonly carrierEndpoints = new Map<string, Promise<unknown>>();
   private readonly dialing = new Map<ActorId, Promise<PeerLink>>();
+  private readonly reannounced = new Set<string>();
   private static rebootInProgress = false;
 
   // Performance Metrics
@@ -475,8 +476,9 @@ export class PostalService {
     return this;
   }
 
-  private publishedRoutes(): Promise<TopicRecord["routes"]> {
-    return Promise.all(
+  /** Endpoints of the publishable carriers that started; one that fails is left out. */
+  private async publishedRoutes(): Promise<TopicRecord["routes"]> {
+    const routes = await Promise.all(
       [...this.linkCarriers.values()].filter((kind) => kind.publishable).map(
         async (kind) => {
           let endpoint = this.carrierEndpoints.get(kind.kind);
@@ -488,10 +490,21 @@ export class PostalService {
             );
             this.carrierEndpoints.set(kind.kind, endpoint);
           }
-          return { transport: kind.kind, endpoint: await endpoint };
+          try {
+            return { transport: kind.kind, endpoint: await endpoint };
+          } catch (error) {
+            // Retry on the next join rather than caching the failure.
+            this.carrierEndpoints.delete(kind.kind);
+            console.error(
+              `[stageforge] link carrier ${kind.kind} unavailable:`,
+              error instanceof Error ? error.message : error,
+            );
+            return null;
+          }
         },
       ),
     );
+    return routes.filter((route) => route !== null);
   }
 
   /** The link to `hub`, dialing one of its published routes if there is none yet. */
@@ -586,10 +599,37 @@ export class PostalService {
       return;
     }
     if (this.localMembers(topic).length === 0) return;
+    const reachable = this.links().some((l) => l.remoteHub === record.hub) ||
+      record.routes.some((route) => this.linkCarriers.has(route.transport));
+    if (!reachable) {
+      // A hub we cannot dial (a browser publishes no routes) can still dial us, but only if it
+      // hears our members: they joined before it was listening. Say it once more, once per hub.
+      const key = `${record.hub}|${topic}`;
+      if (!this.reannounced.has(key)) {
+        this.reannounced.add(key);
+        await this.reannounce(topic);
+      }
+      return;
+    }
     const link = await this.linkToHub(record.hub, record.routes);
     link.attach(record.actorId);
     this.addMember(topic, record.actorId);
     await this.introduce(link, topic);
+  }
+
+  private async reannounce(topic: TopicName): Promise<void> {
+    if (!this.signalingClient) return;
+    const routes = await this.publishedRoutes();
+    if (routes.length === 0) return;
+    for (const actorId of this.localMembers(topic)) {
+      this.signalingClient.publish({
+        type: "join",
+        topic,
+        actorId,
+        hub: this.id,
+        routes,
+      });
+    }
   }
 
   /** Exchange a topic's local members with the hub at the other end of `link`. */
