@@ -30,36 +30,46 @@ original owner worker; normal shutdown/reload still reaches and releases that ac
 
 Actors that can already message each other can negotiate a direct connection, a `Transport`,
 using those ordinary messages as the signaling path. Negotiation never finds peers; topics do
-that.
+that. `transport.connection` is the kind's own object (a `MessagePort`, a `WebSocket`, a
+WebTransport session), used with its own API. Stageforge's message layer is optional on top:
 
 ```ts
-import { Transport } from "@goodpuppies/stageforge";
+import { messages, Transport } from "@goodpuppies/stageforge";
 
 // responder
 Transport.accept("rdp.input", (transport) => {
-  transport.onmessage = (event) => inject(event);
+  messages(transport).onmessage = (event) => inject(event);
 });
 
 // initiator
 const transport = await Transport.open(peer, { purpose: "rdp.input" });
-transport.send({ x: 10, y: 20 });
-transport.close("done");
+const m = messages(transport);   // values in order, buffered until onmessage, close reasons
+m.send({ x: 10, y: 20 });
+m.close("done");
+
+// or the raw connection
+const socket = (await Transport.open(peer, { purpose: "feed", kinds: ["websocket"] }))
+  .connection as WebSocket;
 ```
 
 The responder picks the first kind in the initiator's preference list that both sides can use
-across their locality (same process, same host, network), and which side listens. Built-in kinds:
+across their locality (same process, same host, network), and which side listens.
 
-| Kind | Reach | Notes |
-| --- | --- | --- |
-| `messageport` | same process | MessageChannel between thread actors; bypasses the hub; transfers ArrayBuffers |
-| `websocket` | host (loopback bind) or network | Deno listens on a lazily started server; single-use token per transport; binary frames for ArrayBuffers, JSON text otherwise |
+Kinds are modules, registered per actor the way worker wrappers are registered per hub:
+`registerTransportKind({ kind, listenReach, connectReach, preferListener, listen, connect })`,
+where `listen`/`connect` resolve with `{ connection, closed, close(reason), frames?() }`;
+`frames` is how the message layer rides on that connection, if it can. Stageforge ships two:
 
-Add kinds with `registerTransportKind({ kind, listenReach, connectReach, preferListener, listen,
-connect })`; replace the WebSocket listener's bind or advertised URL with
-`registerTransportKind(webSocketTransport({ hostname, publicUrl, reach }))`. Transports buffer
-messages until `onmessage` is set and close when either actor shuts down gracefully
-(`SHUTDOWN`). A MessagePort gives no signal if the peer's worker is terminated abruptly.
-`TRANSPORTS` on any actor lists its open transports.
+| Kind | Registered | Reach | Notes |
+| --- | --- | --- | --- |
+| `messageport` | by default | same process | MessageChannel between thread actors; bypasses the hub; transfers ArrayBuffers |
+| `websocket` | `registerTransportKind(webSocketTransport({ hostname, publicUrl, reach }))` | host (loopback bind) or network | Deno listens on a lazily started server; single-use token per transport; message layer: binary frames for ArrayBuffers, JSON text otherwise |
+
+Applications add their own (PetPlay: WebTransport through its media server). Transports close
+when their actor shuts down gracefully (`SHUTDOWN`). `transport.closed` reports what the kind
+can see: a raw MessagePort gives no signal when the other end goes away, so use the message
+layer's close (which sends the reason) where that matters. `TRANSPORTS` on any actor lists its
+open transports.
 
 ## Topics and remote actors
 

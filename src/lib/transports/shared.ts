@@ -1,4 +1,7 @@
-/** Types shared by the transport core and its kinds; no imports, so kinds can extend it. */
+/**
+ * The interface between the transport core and its kinds. No imports, so a kind can live in any
+ * module (stageforge's own, or an application's) and register itself like a worker wrapper.
+ */
 
 /** How far apart two endpoints are. Ordered: a kind that reaches "host" also reaches "process". */
 export type Reach = "process" | "host" | "network";
@@ -8,16 +11,19 @@ export function reachCovers(available: Reach | null, needed: Reach): boolean {
   return available !== null && REACH_ORDER[available] >= REACH_ORDER[needed];
 }
 
-/** A frame-carrying link established by a kind. The channel layer owns the framing. */
-export interface TransportLink {
+/** A frame of stageforge's message layer (`messages(transport)`): data, or close with a reason. */
+export type TransportFrame =
+  | { t: "d"; d: unknown }
+  | { t: "c"; r?: string };
+
+/** How a kind carries message-layer frames over its connection, if it can. */
+export interface FrameLink {
   send(frame: TransportFrame, transfer?: Transferable[]): void;
+  /** Set by the message layer; frames that arrive before it is set are kept. */
   onframe: ((frame: TransportFrame) => void) | null;
-  /** Called once when the link ends for any reason other than our own `close()`. */
-  onclose: ((reason?: string) => void) | null;
-  close(): void;
 }
 
-/** Buffers frames that arrive before the channel layer attaches. */
+/** Buffers frames that arrive before the message layer attaches. */
 export class FrameSink {
   #onframe: ((frame: TransportFrame) => void) | null = null;
   #queue: TransportFrame[] = [];
@@ -34,9 +40,16 @@ export class FrameSink {
   }
 }
 
-export type TransportFrame =
-  | { t: "d"; d: unknown }
-  | { t: "c"; r?: string };
+/** What a kind hands back: its own connection object and how it ends. */
+export interface KindConnection<C = unknown> {
+  /** The native object: a MessagePort, a WebSocket, a WebTransport session, a socket. */
+  readonly connection: C;
+  /** Resolves when the connection ends, from either side, as far as the kind can tell. */
+  readonly closed: Promise<string | undefined>;
+  close(reason?: string): void;
+  /** Present when stageforge's message layer can run over this connection. */
+  frames?(): FrameLink;
+}
 
 export type TransportParams = Readonly<Record<string, unknown>>;
 
@@ -45,7 +58,7 @@ export type ListenResult = {
   descriptor: unknown;
   /** Objects inside `descriptor` that must be transferred rather than cloned. */
   transfer?: Transferable[];
-  link: Promise<TransportLink>;
+  connection: Promise<KindConnection>;
   cancel(): void;
 };
 
@@ -61,5 +74,22 @@ export interface TransportKind {
    */
   readonly preferListener: "initiator" | "responder";
   listen(params: TransportParams): Promise<ListenResult>;
-  connect(descriptor: unknown, params: TransportParams): Promise<TransportLink>;
+  connect(descriptor: unknown, params: TransportParams): Promise<KindConnection>;
+}
+
+/** A promise with its resolver, for a kind's `closed`. */
+export function closedSignal(): {
+  closed: Promise<string | undefined>;
+  end(reason?: string): void;
+} {
+  let end!: (reason?: string) => void;
+  let done = false;
+  const closed = new Promise<string | undefined>((resolve) => {
+    end = (reason) => {
+      if (done) return;
+      done = true;
+      resolve(reason);
+    };
+  });
+  return { closed, end };
 }

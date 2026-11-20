@@ -1,16 +1,25 @@
 /**
  * Negotiated transports between actors.
  *
- * Two actors that can already message each other (a local Worker, an IPC child, a remote proxy)
- * use those ordinary messages to agree on a second, direct path: a MessagePort between
- * threads, a WebSocket to another host or a browser, and later Unix sockets, WebTransport or
- * iroh. Negotiation never discovers peers; that is what topics are for.
+ * Two actors that can already message each other (a local Worker, an IPC child, a remote actor
+ * found through a topic) use those ordinary messages to agree on a second, direct connection:
+ * a MessagePort between threads, a WebSocket to another host or a browser, a WebTransport
+ * session, a Unix socket. Negotiation never discovers peers; that is what topics are for.
+ *
+ * A `Transport` is that connection: `transport.connection` is the kind's own object, used with
+ * its own API. Stageforge's message layer is optional on top, for kinds that can carry it:
  *
  * ```ts
- * Transport.accept("rdp.input", (transport) => { transport.onmessage = (event) => inject(event) });
+ * Transport.accept("rdp.input", (transport) => {
+ *   messages(transport).onmessage = (event) => inject(event);
+ * });
  * const transport = await Transport.open(peer, { purpose: "rdp.input" });
- * transport.send({ x: 10, y: 20 });
+ * messages(transport).send({ x: 10, y: 20 });
  * ```
+ *
+ * Kinds are modules, registered per actor like worker wrappers are per hub
+ * (`registerTransportKind`). `messageport` is registered by default; `websocket`
+ * (`transports/webSocket.ts`) and application kinds are registered by the actors that use them.
  *
  * Protocol, all as ordinary actor messages from initiator I to responder R:
  *
@@ -21,25 +30,22 @@
  * 3. If I listens instead, I sends `TRANSPORTCONNECT {id, descriptor}` (which may transfer
  *    objects, such as a MessagePort, that a reply cannot), and R connects.
  * 4. If I fails after R started listening, I sends `TRANSPORTCANCEL {id}`.
- *
- * A `Transport` is one end of such a path. Kinds only move frames; the `Transport` adds data and
- * close framing, buffers until the receiver sets `onmessage`, and is closed when its actor shuts
- * down.
  */
 import { PostMan } from "./PostMan.ts";
 import { type ActorId, resolveActorId } from "./types.ts";
 import { messagePortTransport } from "./transports/messagePort.ts";
-import { webSocketTransport } from "./transports/webSocket.ts";
 import {
   type ListenResult,
   type Reach,
   reachCovers,
+  type KindConnection,
+  type TransportFrame,
   type TransportKind,
-  type TransportLink,
   type TransportParams,
 } from "./transports/shared.ts";
 export * from "./transports/shared.ts";
-export { messagePortTransport, webSocketTransport };
+export { messagePortTransport };
+export { webSocketTransport, type WebSocketTransportOptions } from "./transports/webSocket.ts";
 
 /** Where an actor runs. `process` is unique per OS process (or per browser worker). */
 export type Locality = {
@@ -117,7 +123,6 @@ export function transportKinds(): string[] {
 }
 
 registerTransportKind(messagePortTransport());
-registerTransportKind(webSocketTransport());
 
 // ---------------------------------------------------------------------------------------------
 // Transports
@@ -131,7 +136,7 @@ export type TransportInfo = {
   params: TransportParams;
 };
 
-/** One end of a negotiated transport. */
+/** One end of a negotiated connection between two actors. */
 export class Transport {
   /** Handle transports opened towards this actor for `purpose`. Returns an unregister function. */
   static accept(purpose: string, handler: AcceptHandler): () => void {
@@ -185,14 +190,14 @@ export class Transport {
       params: offer.params,
     };
     if (answer.listener === "responder") {
-      let link: TransportLink;
+      let connection: KindConnection;
       try {
-        link = await kind.connect(answer.descriptor, offer.params);
+        connection = await kind.connect(answer.descriptor, offer.params);
       } catch (error) {
         void post(peer, "TRANSPORTCANCEL", { id: offer.id }).catch(() => {});
         throw error;
       }
-      return track(new Transport(info, link));
+      return track(new Transport(info, connection));
     }
     const listening = await kind.listen(offer.params);
     try {
@@ -204,34 +209,29 @@ export class Transport {
       listening.cancel();
       throw error;
     }
-    return track(new Transport(info, await listening.link));
+    return track(new Transport(info, await listening.connection));
   }
 
+  /** Resolves with the reason once the connection has ended, from either side. */
   readonly closed: Promise<string | undefined>;
-  #onmessage: ((data: unknown) => void) | null = null;
-  #pending: unknown[] = [];
   #isClosed = false;
-  #resolveClosed!: (reason: string | undefined) => void;
-  onclose: ((reason?: string) => void) | null = null;
 
   constructor(
     readonly info: TransportInfo,
-    private readonly link: TransportLink,
+    private readonly kindConnection: KindConnection,
   ) {
-    this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
-    link.onframe = (frame) => {
-      if (frame.t === "c") {
-        this.#finish(frame.r);
-        return;
-      }
-      if (this.#onmessage) this.#onmessage(frame.d);
-      else this.#pending.push(frame.d);
-    };
-    link.onclose = (reason) => this.#finish(reason ?? "transport closed");
+    this.closed = kindConnection.closed.then((reason) => {
+      this.#isClosed = true;
+      openTransports.delete(this);
+      return reason;
+    });
   }
 
   get id(): string {
     return this.info.id;
+  }
+  get kind(): string {
+    return this.info.kind;
   }
   get peer(): ActorId {
     return this.info.peer;
@@ -240,39 +240,22 @@ export class Transport {
     return this.#isClosed;
   }
 
-  /** Receives each message. Messages that arrived before it was set are delivered first. */
-  get onmessage(): ((data: unknown) => void) | null {
-    return this.#onmessage;
-  }
-  set onmessage(handler: ((data: unknown) => void) | null) {
-    this.#onmessage = handler;
-    if (!handler) return;
-    for (const data of this.#pending.splice(0)) handler(data);
+  /** The kind's own connection object (MessagePort, WebSocket, ...), to use with its API. */
+  get connection(): unknown {
+    return this.kindConnection.connection;
   }
 
-  send(data: unknown, transfer?: Transferable[]): void {
-    if (this.#isClosed) throw new Error(`Transport ${this.info.id} is closed`);
-    this.link.send({ t: "d", d: data }, transfer);
-  }
-
+  /** End the connection. Over the message layer, prefer `messages(transport).close(reason)`. */
   close(reason?: string): void {
-    if (this.#isClosed) return;
-    try {
-      this.link.send({ t: "c", r: reason });
-    } catch {
-      // The link is already gone; closing locally is all that is left.
-    }
-    this.#finish(reason, true);
-  }
-
-  #finish(reason: string | undefined, local = false): void {
     if (this.#isClosed) return;
     this.#isClosed = true;
     openTransports.delete(this);
-    if (local) queueMicrotask(() => this.link.close());
-    else this.link.close();
-    this.onclose?.(reason);
-    this.#resolveClosed(reason);
+    this.kindConnection.close(reason);
+  }
+
+  /** @internal The kind's frame link, for the message layer. */
+  frames(): ReturnType<NonNullable<KindConnection["frames"]>> | null {
+    return this.kindConnection.frames?.() ?? null;
   }
 }
 
@@ -396,8 +379,8 @@ export async function handleTransportOffer(
     if (listener === "initiator") return { kind: kind.kind, listener };
     const listening = await kind.listen(offer.params);
     pending.listening = listening;
-    listening.link.then(
-      (link) => deliver(pending, link),
+    listening.connection.then(
+      (connection) => deliver(pending, connection),
       () => pendingResponders.delete(offer.id),
     );
     return { kind: kind.kind, listener, descriptor: listening.descriptor };
@@ -415,11 +398,11 @@ export async function handleTransportConnect(
 ): Promise<true> {
   const pending = pendingResponders.get(payload.id);
   if (!pending) throw new Error(`Unknown transport negotiation ${payload.id}`);
-  const link = await pending.kind.connect(
+  const connection = await pending.kind.connect(
     payload.descriptor,
     pending.offer.params,
   );
-  deliver(pending, link);
+  deliver(pending, connection);
   return true;
 }
 
@@ -430,7 +413,7 @@ export function handleTransportCancel(payload: { id: string }): true {
   return true;
 }
 
-function deliver(pending: PendingResponder, link: TransportLink): void {
+function deliver(pending: PendingResponder, connection: KindConnection): void {
   pendingResponders.delete(pending.offer.id);
   const transport = track(
     new Transport({
@@ -440,7 +423,7 @@ function deliver(pending: PendingResponder, link: TransportLink): void {
       peer: pending.offer.from,
       role: "responder",
       params: pending.offer.params,
-    }, link),
+    }, connection),
   );
   const accept = acceptors.get(pending.offer.purpose);
   if (!accept) {
@@ -456,4 +439,99 @@ function deliver(pending: PendingResponder, link: TransportLink): void {
     );
     transport.close("acceptor failed");
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Message layer
+
+/** Stageforge's message layer over a transport: values in order, buffering, close reasons. */
+export class TransportMessages {
+  #onmessage: ((data: unknown) => void) | null = null;
+  #pending: unknown[] = [];
+  #onclose: ((reason?: string) => void) | null = null;
+  readonly closed: Promise<string | undefined>;
+  #resolveClosed!: (reason: string | undefined) => void;
+  #isClosed = false;
+
+  constructor(
+    readonly transport: Transport,
+    private readonly link: NonNullable<ReturnType<Transport["frames"]>>,
+  ) {
+    this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
+    link.onframe = (frame: TransportFrame) => {
+      if (frame.t === "c") {
+        this.#finish(frame.r);
+        transport.close(frame.r);
+        return;
+      }
+      if (this.#onmessage) this.#onmessage(frame.d);
+      else this.#pending.push(frame.d);
+    };
+    void transport.closed.then((reason) => this.#finish(reason ?? "transport closed"));
+  }
+
+  /** Receives each message. Messages that arrived before it was set are delivered first. */
+  get onmessage(): ((data: unknown) => void) | null {
+    return this.#onmessage;
+  }
+  set onmessage(handler: ((data: unknown) => void) | null) {
+    this.#onmessage = handler;
+    if (!handler) return;
+    for (const data of this.#pending.splice(0)) handler(data);
+  }
+
+  /** Called once with the reason the other side gave, or why the connection ended. */
+  get onclose(): ((reason?: string) => void) | null {
+    return this.#onclose;
+  }
+  set onclose(handler: ((reason?: string) => void) | null) {
+    this.#onclose = handler;
+  }
+
+  get isClosed(): boolean {
+    return this.#isClosed;
+  }
+
+  send(data: unknown, transfer?: Transferable[]): void {
+    if (this.#isClosed) throw new Error(`Transport ${this.transport.id} is closed`);
+    this.link.send({ t: "d", d: data }, transfer);
+  }
+
+  /** Tell the other side why, then end the connection. */
+  close(reason?: string): void {
+    if (this.#isClosed) return;
+    try {
+      this.link.send({ t: "c", r: reason });
+    } catch {
+      // The connection is already gone; closing locally is all that is left.
+    }
+    this.#finish(reason);
+    // After the close frame is on its way.
+    queueMicrotask(() => this.transport.close(reason));
+  }
+
+  #finish(reason: string | undefined): void {
+    if (this.#isClosed) return;
+    this.#isClosed = true;
+    this.#onclose?.(reason);
+    this.#resolveClosed(reason);
+  }
+}
+
+const messageLayers = new WeakMap<Transport, TransportMessages>();
+
+/**
+ * The message layer for `transport`, created on first use. Both ends must use it. Throws for a
+ * kind whose connection cannot carry it.
+ */
+export function messages(transport: Transport): TransportMessages {
+  let layer = messageLayers.get(transport);
+  if (layer) return layer;
+  const link = transport.frames();
+  if (!link) {
+    throw new Error(`Transport kind ${transport.kind} has no message layer; use its connection`);
+  }
+  layer = new TransportMessages(transport, link);
+  messageLayers.set(transport, layer);
+  return layer;
 }

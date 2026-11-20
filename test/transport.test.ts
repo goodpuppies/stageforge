@@ -173,7 +173,7 @@ Deno.test("websocket tokens are single use", async () => {
   try {
     const listening = await kind.listen({});
     const first = await kind.connect(listening.descriptor, {});
-    const link = await listening.link;
+    const accepted = await listening.connection;
     let refused: unknown;
     try {
       await kind.connect(listening.descriptor, {});
@@ -184,11 +184,26 @@ Deno.test("websocket tokens are single use", async () => {
       refused instanceof Error && refused.message.includes("refused"),
       String(refused),
     );
+    assert(first.connection instanceof WebSocket, "the connection is the WebSocket");
     first.close();
-    link.close();
+    accepted.close();
   } finally {
     await kind.shutdown();
   }
+});
+
+Deno.test("a raw websocket transport is the WebSocket itself", async () => {
+  await withPeers([undefined, undefined], async (postal, a, b) => {
+    const result = await call<{ kind: string; isSocket: boolean; echoed: string }>(
+      postal,
+      a,
+      "RAWSOCKET",
+      { peer: b },
+    );
+    assert(result.kind === "websocket", result.kind);
+    assert(result.isSocket, "connection is a WebSocket");
+    assert(result.echoed === "PLAIN TEXT", result.echoed);
+  });
 });
 
 Deno.test("locality relation", () => {

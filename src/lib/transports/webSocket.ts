@@ -6,17 +6,23 @@
  * descriptor `{url, token}` travels only over the existing actor route, so the socket inherits
  * that route's peer identity instead of trusting whoever reaches the URL.
  *
- * Binary data (an ArrayBuffer or typed array as the whole message) goes as a binary frame and
- * arrives as an ArrayBuffer. Everything else goes as JSON text (BigInts preserved), so values
- * JSON cannot represent (Maps, Dates, typed arrays nested in objects) do not survive.
+ * The connection is the `WebSocket`, open and past the handshake, with `binaryType`
+ * "arraybuffer". Use it directly, or run the message layer over it (`messages(transport)`):
+ * binary data (an ArrayBuffer or typed array as the whole message) then goes as a binary frame
+ * and arrives as an ArrayBuffer; everything else goes as JSON text (BigInts and bytes kept).
+ *
+ * Not registered by default: an actor that should listen or connect this way registers it,
+ * `registerTransportKind(webSocketTransport({ hostname, publicUrl }))`.
  */
 import {
+  closedSignal,
   FrameSink,
+  type FrameLink,
+  type KindConnection,
   type ListenResult,
   type Reach,
   type TransportFrame,
   type TransportKind,
-  type TransportLink,
 } from "./shared.ts";
 import {
   decodeWebSocketWorkerMessage,
@@ -36,56 +42,58 @@ export type WebSocketTransportOptions = {
 
 const PATH = "/stageforge/transport";
 
-class SocketLink extends FrameSink implements TransportLink {
-  onclose: ((reason?: string) => void) | null = null;
-  #closing = false;
+class SocketFrames extends FrameSink implements FrameLink {
   constructor(private readonly socket: WebSocket) {
     super();
-    socket.binaryType = "arraybuffer";
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
         this.deliver({ t: "d", d: event.data });
         return;
       }
       try {
-        this.deliver(
-          decodeWebSocketWorkerMessage(String(event.data)) as TransportFrame,
-        );
+        this.deliver(decodeWebSocketWorkerMessage(String(event.data)) as TransportFrame);
       } catch {
         // Drop malformed frames; the peer speaks this protocol or nothing.
       }
     };
-    socket.onclose = (event) => {
-      if (!this.#closing) {
-        this.onclose?.(event.reason || `socket closed (${event.code})`);
-      }
-    };
-    socket.onerror = () => {};
   }
   send(frame: TransportFrame): void {
     if (frame.t === "d" && frame.d instanceof ArrayBuffer) {
       this.socket.send(frame.d);
     } else if (frame.t === "d" && ArrayBuffer.isView(frame.d)) {
       const view = frame.d;
-      this.socket.send(
-        new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice(),
-      );
+      this.socket.send(new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice());
     } else {
       this.socket.send(encodeWebSocketWorkerMessage(frame));
     }
   }
-  close(): void {
-    this.#closing = true;
-    try {
-      this.socket.close(1000);
-    } catch {
-      // Already closed.
-    }
-  }
+}
+
+function socketConnection(socket: WebSocket): KindConnection<WebSocket> {
+  const { closed, end } = closedSignal();
+  let frames: SocketFrames | null = null;
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = null;
+  socket.onerror = () => {};
+  socket.addEventListener("close", (event) => end(event.reason || `socket closed (${event.code})`));
+  return {
+    connection: socket,
+    closed,
+    close(reason) {
+      try {
+        // A close reason is at most 123 bytes.
+        socket.close(1000, reason?.slice(0, 120));
+      } catch {
+        // Already closed.
+      }
+      end(reason);
+    },
+    frames: () => frames ??= new SocketFrames(socket),
+  };
 }
 
 type Waiting = {
-  resolve: (link: TransportLink) => void;
+  resolve: (connection: KindConnection) => void;
   reject: (error: Error) => void;
 };
 
@@ -145,9 +153,9 @@ export function webSocketTransport(
               return;
             }
             waiting.delete(token as string);
-            const link = new SocketLink(socket);
+            socket.onmessage = null;
             socket.send(JSON.stringify({ ok: true }));
-            entry.resolve(link);
+            entry.resolve(socketConnection(socket));
           };
           return response;
         });
@@ -169,15 +177,15 @@ export function webSocketTransport(
       const address = await ensureServer();
       const token = crypto.randomUUID() + crypto.randomUUID();
       let entry!: Waiting;
-      const link = new Promise<TransportLink>((resolve, reject) => {
+      const connection = new Promise<KindConnection>((resolve, reject) => {
         entry = { resolve, reject };
       });
       waiting.set(token, entry);
       // A cancelled listen rejects nobody is awaiting; keep that from surfacing as unhandled.
-      link.catch(() => {});
+      connection.catch(() => {});
       return {
         descriptor: { url: address, token },
-        link,
+        connection,
         cancel: () => {
           if (waiting.delete(token)) {
             entry.reject(new Error("listen cancelled"));
@@ -185,7 +193,7 @@ export function webSocketTransport(
         },
       };
     },
-    connect(descriptor: unknown): Promise<TransportLink> {
+    connect(descriptor: unknown): Promise<KindConnection> {
       const { url: target, token } = (descriptor ?? {}) as {
         url?: unknown;
         token?: unknown;
@@ -215,7 +223,8 @@ export function webSocketTransport(
             socket.close(4400, "bad handshake");
             return;
           }
-          resolve(new SocketLink(socket));
+          socket.onclose = null;
+          resolve(socketConnection(socket));
         };
       });
     },
