@@ -7,7 +7,7 @@
  * that route's peer identity instead of trusting whoever reaches the URL.
  *
  * The connection is the `WebSocket`, open and past the handshake, with `binaryType`
- * "arraybuffer". Use it directly, or run the message layer over it (`messages(transport)`):
+ * "arraybuffer". Messages that arrive before `onmessage` is set are kept and replayed to it. Use it directly, or run the message layer over it (`messages(transport)`):
  * binary data (an ArrayBuffer or typed array as the whole message) then goes as a binary frame
  * and arrives as an ArrayBuffer; everything else goes as JSON text (BigInts and bytes kept).
  *
@@ -69,11 +69,34 @@ class SocketFrames extends FrameSink implements FrameLink {
   }
 }
 
+/**
+ * Messages can arrive before anyone listens: the peer may send the moment the socket opens. Keep
+ * them, and replay them to the first `onmessage` handler set on this socket.
+ */
+function keepEarlyMessages(socket: WebSocket): void {
+  socket.onmessage = null;
+  const early: MessageEvent[] = [];
+  const keep = (event: MessageEvent) => early.push(event);
+  socket.addEventListener("message", keep);
+  let handler: ((this: WebSocket, event: MessageEvent) => unknown) | null = null;
+  socket.addEventListener("message", (event) => handler?.call(socket, event));
+  Object.defineProperty(socket, "onmessage", {
+    configurable: true,
+    get: () => handler,
+    set(next: typeof handler) {
+      handler = next;
+      if (!next) return;
+      socket.removeEventListener("message", keep);
+      for (const event of early.splice(0)) next.call(socket, event);
+    },
+  });
+}
+
 function socketConnection(socket: WebSocket): KindConnection<WebSocket> {
   const { closed, end } = closedSignal();
   let frames: SocketFrames | null = null;
   socket.binaryType = "arraybuffer";
-  socket.onmessage = null;
+  keepEarlyMessages(socket);
   socket.onerror = () => {};
   socket.addEventListener("close", (event) => end(event.reason || `socket closed (${event.code})`));
   return {

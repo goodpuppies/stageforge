@@ -23,6 +23,10 @@ new PostMan(
     __INIT__: () => {
       registerTransportKind(webSocketTransport());
       // Echo every message back on the transport it came from.
+      // Speaks first, the moment the socket opens.
+      Transport.accept("raw-hello", (transport) => {
+        (transport.connection as WebSocket).send("hello first");
+      });
       // The raw connection, no message layer: echo what arrives, uppercased.
       Transport.accept("raw-echo", (transport) => {
         const socket = transport.connection as WebSocket;
@@ -89,6 +93,20 @@ new PostMan(
       seqs.push(n);
     },
     SEQS: (_payload: null) => seqs,
+    /** Open a raw websocket, attach a handler only later: what came first is replayed. */
+    RAWLATE: async (payload: { peer: string }) => {
+      const transport = await Transport.open(payload.peer, {
+        purpose: "raw-hello",
+        kinds: ["websocket"],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const socket = transport.connection as WebSocket;
+      const first = await new Promise<string>((resolve) => {
+        socket.onmessage = (event) => resolve(String(event.data));
+      });
+      transport.close("bye");
+      return first;
+    },
     /** Open a raw websocket transport and exchange one text message on the WebSocket itself. */
     RAWSOCKET: async (payload: { peer: string }) => {
       const transport = await Transport.open(payload.peer, {

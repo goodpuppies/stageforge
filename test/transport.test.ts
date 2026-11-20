@@ -206,6 +206,13 @@ Deno.test("a raw websocket transport is the WebSocket itself", async () => {
   });
 });
 
+Deno.test("a websocket keeps messages sent before the handler is set", async () => {
+  await withPeers([undefined, undefined], async (postal, a, b) => {
+    const first = await call<string>(postal, a, "RAWLATE", { peer: b });
+    assert(first === "hello first", first);
+  });
+});
+
 Deno.test("locality relation", () => {
   const p = { runtime: "deno" as const, host: "h", process: "h:1:9" };
   assert(relation(p, { ...p }) === "process", "same process");
