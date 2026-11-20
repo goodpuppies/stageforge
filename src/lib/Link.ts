@@ -39,8 +39,18 @@ export interface Carrier {
   close(reason?: string): void;
 }
 
+/** A way for hubs to reach each other at all, for topics (see PostalService.registerLinkCarrier). */
+export type LinkCarrierKind = {
+  kind: string;
+  /** Safe to put in a public topic record: an iroh node id, never a URL plus secret. */
+  publishable: boolean;
+  /** Start accepting carriers; resolves with the endpoint peers connect to. */
+  listen(accept: (carrier: Carrier) => void): Promise<unknown>;
+  connect(endpoint: unknown): Promise<Carrier>;
+};
+
 type Frame =
-  | { k: "hello"; hub: ActorId }
+  | { k: "hello"; hub: ActorId; dialer?: ActorId | null }
   | { k: "m"; m: Message }
   | { k: "switch" };
 
@@ -65,6 +75,10 @@ type CarrierState = { carrier: Carrier; leftByPeer: boolean };
 
 export class PeerLink {
   remoteHub: ActorId | null = null;
+  /** The hub that dialed this link, if either side said (used to drop duplicate links). */
+  dialer: ActorId | null = null;
+  /** Routes this link carried when it closed (to re-home them). */
+  lastRoutes: ActorId[] = [];
   /** Number of carrier switches so far. */
   epoch = 0;
   /** Frames that arrived on a new carrier before the peer left the old one (held, not lost). */
@@ -81,11 +95,16 @@ export class PeerLink {
   #routes = new Set<ActorId>();
   #upgrading: Promise<void> = Promise.resolve();
 
-  constructor(private readonly host: LinkHost, carrier: Carrier) {
+  constructor(
+    private readonly host: LinkHost,
+    carrier: Carrier,
+    options: { dialed?: boolean } = {},
+  ) {
     this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
     this.#ready = new Promise((resolve) => this.#resolveReady = resolve);
+    if (options.dialed) this.dialer = host.id;
     this.#addCarrier(carrier);
-    this.#send({ k: "hello", hub: host.id });
+    this.#send({ k: "hello", hub: host.id, dialer: this.dialer });
   }
 
   /** Resolves with the remote hub's id once both hellos crossed. */
@@ -167,6 +186,7 @@ export class PeerLink {
     }
     this.#carriers = [];
     this.#held.clear();
+    this.lastRoutes = [...this.#routes];
     for (const id of this.#routes) this.host.detachProxy(id);
     this.#routes.clear();
     this.host.forgetLink(this);
@@ -204,6 +224,7 @@ export class PeerLink {
       case "hello":
         if (!this.remoteHub) {
           this.remoteHub = frame.hub;
+          this.dialer ??= frame.dialer ?? null;
           this.attach(frame.hub);
           this.#resolveReady(frame.hub);
         }

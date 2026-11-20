@@ -3,6 +3,7 @@ import {
   type ActorId,
   type ActorW,
   createActorId,
+  createTopicName,
   type GenericActorFunctions,
   type Message,
   type MessageFrom,
@@ -15,8 +16,14 @@ import {
 import { PostMessage, runFunctions } from "./shared.ts";
 import { popTransferForPost, resolveActorRefsForClone } from "./utils.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
-import { SignalingClient } from "./SignalingClient.ts";
-import { type Carrier, LINK_PURPOSE, type LinkHost, PeerLink } from "./Link.ts";
+import { SignalingClient, type TopicRecord } from "./SignalingClient.ts";
+import {
+  type Carrier,
+  LINK_PURPOSE,
+  type LinkCarrierKind,
+  type LinkHost,
+  PeerLink,
+} from "./Link.ts";
 import {
   handleTransportCancel,
   handleTransportConnect,
@@ -79,7 +86,6 @@ function perfRouteString(value: string | string[]): string {
 export class PostalService {
   public static actors: Map<ActorId, ActorW> = new Map();
   public static lastSender: ActorId | null = null;
-  public static debugMode = false;
   public static onActorWorkerError?: (event: ErrorEvent) => void;
   private static topicRegistry: Map<TopicName, Set<ActorId>> = new Map();
   private callbackMap: Map<symbol, Signal<any>> = new Map();
@@ -92,6 +98,9 @@ export class PostalService {
   /** This hub's address for other hubs. Locally, `System` still means this hub. */
   readonly id: ActorId = createActorId(`postal@${crypto.randomUUID()}`);
   private readonly peerLinks = new Set<PeerLink>();
+  private readonly linkCarriers = new Map<string, LinkCarrierKind>();
+  private readonly carrierEndpoints = new Map<string, Promise<unknown>>();
+  private readonly dialing = new Map<ActorId, Promise<PeerLink>>();
   private static rebootInProgress = false;
 
   // Performance Metrics
@@ -176,11 +185,39 @@ export class PostalService {
    * Link this hub to another over `carrier` (see Link.ts). Resolves once both hubs know each
    * other; route remote actors with `link.attach(actorId)`.
    */
-  async link(carrier: Carrier): Promise<PeerLink> {
-    const link = new PeerLink(this.linkHost, carrier);
+  async link(
+    carrier: Carrier,
+    options: { dialed?: boolean } = {},
+  ): Promise<PeerLink> {
+    const link = new PeerLink(this.linkHost, carrier, options);
     this.peerLinks.add(link);
     await link.ready();
-    return link;
+    void link.closed.then(() => this.rehomeRoutes(link));
+    return this.dedupe(link);
+  }
+
+  /**
+   * Two hubs that dial each other at once end up with two links. Both sides keep the one dialed
+   * by the smaller hub id (an undialed link first), so they agree without talking.
+   */
+  private dedupe(link: PeerLink): PeerLink {
+    const same = this.links().filter((l) => l.remoteHub === link.remoteHub);
+    if (same.length < 2) return link;
+    const key = (l: PeerLink) => l.dialer ?? "";
+    const keep = same.reduce((best, l) => key(l) < key(best) ? l : best);
+    for (const other of same) {
+      if (other !== keep) other.close("duplicate link");
+    }
+    return keep;
+  }
+
+  /** Routes of a closed link move to another link to the same hub, if there is one. */
+  private rehomeRoutes(closed: PeerLink): void {
+    const next = this.links().find((l) =>
+      l !== closed && l.remoteHub === closed.remoteHub
+    );
+    if (!next) return;
+    for (const id of closed.lastRoutes) next.attach(id);
   }
 
   links(): PeerLink[] {
@@ -421,20 +458,154 @@ export class PostalService {
   initSignalingClient(serverUrl: string): void {
     LogChannel.log("initSignalingClient", serverUrl);
     this.signalingClient = new SignalingClient(serverUrl);
-
-    // Connect to the signaling server
-    try {
-      this.signalingClient.connect();
-    } catch (error) {
-      LogChannel.log(
-        "postalservice",
-        "Failed to connect to signaling server:",
-        error,
+    this.signalingClient.onRecord = (record) =>
+      void this.onTopicRecord(record).catch((error) =>
+        LogChannel.log("postalservice", "topic record failed:", error)
       );
+    void this.signalingClient.connect();
+  }
+
+  /**
+   * Make this hub reachable through `kind` for topic peers. `publishable` kinds put their
+   * endpoint in public topic records, so only register as publishable what is safe to publish
+   * (an iroh node id), never a URL that needs a secret.
+   */
+  registerLinkCarrier(kind: LinkCarrierKind): this {
+    this.linkCarriers.set(kind.kind, kind);
+    return this;
+  }
+
+  private publishedRoutes(): Promise<TopicRecord["routes"]> {
+    return Promise.all(
+      [...this.linkCarriers.values()].filter((kind) => kind.publishable).map(
+        async (kind) => {
+          let endpoint = this.carrierEndpoints.get(kind.kind);
+          if (!endpoint) {
+            endpoint = kind.listen((carrier) =>
+              void this.link(carrier).catch((error) =>
+                LogChannel.log("postalservice", "incoming link failed:", error)
+              )
+            );
+            this.carrierEndpoints.set(kind.kind, endpoint);
+          }
+          return { transport: kind.kind, endpoint: await endpoint };
+        },
+      ),
+    );
+  }
+
+  /** The link to `hub`, dialing one of its published routes if there is none yet. */
+  private linkToHub(
+    hub: ActorId,
+    routes: TopicRecord["routes"],
+  ): Promise<PeerLink> {
+    const existing = this.links().find((link) => link.remoteHub === hub);
+    if (existing) return Promise.resolve(existing);
+    let dialing = this.dialing.get(hub);
+    if (dialing) return dialing;
+    dialing = (async () => {
+      const errors: string[] = [];
+      for (const route of routes) {
+        const kind = this.linkCarriers.get(route.transport);
+        if (!kind) continue;
+        try {
+          return await this.link(await kind.connect(route.endpoint), {
+            dialed: true,
+          });
+        } catch (error) {
+          errors.push(`${route.transport}: ${String(error)}`);
+        }
+      }
+      throw new Error(
+        `Cannot reach hub ${hub}${
+          errors.length ? ` (${errors.join("; ")})` : ": no usable route"
+        }`,
+      );
+    })().finally(() => this.dialing.delete(hub));
+    this.dialing.set(hub, dialing);
+    return dialing;
+  }
+
+  private isLocal(actorId: ActorId): boolean {
+    const actor = PostalService.actors.get(actorId);
+    return !!actor && actor.ownership !== "external";
+  }
+
+  private localMembers(topic: TopicName): ActorId[] {
+    return [...(PostalService.topicRegistry.get(topic) ?? [])].filter((id) =>
+      this.isLocal(id)
+    );
+  }
+
+  /** Add a member and tell the local members about it (remote hubs tell their own). */
+  private addMember(topic: TopicName, member: ActorId): void {
+    let members = PostalService.topicRegistry.get(topic);
+    if (!members) PostalService.topicRegistry.set(topic, members = new Set());
+    if (members.has(member)) return;
+    members.add(member);
+    const local = this.isLocal(member);
+    for (const other of members) {
+      if (other === member) continue;
+      if (this.isLocal(other)) {
+        this.PostMessage({ target: other, type: "ADDCONTACT", payload: member });
+      }
+      if (local) {
+        this.PostMessage({ target: member, type: "ADDCONTACT", payload: other });
+      }
     }
   }
 
-  //#endregion
+  private removeMember(topic: TopicName, member: ActorId): void {
+    const members = PostalService.topicRegistry.get(topic);
+    if (!members?.delete(member)) return;
+    const local = this.isLocal(member);
+    for (const other of members) {
+      if (this.isLocal(other)) {
+        this.PostMessage({
+          target: other,
+          type: "REMOVECONTACT",
+          payload: member,
+        });
+      }
+      if (local) {
+        this.PostMessage({
+          target: member,
+          type: "REMOVECONTACT",
+          payload: other,
+        });
+      }
+    }
+  }
+
+  /** A record from the topic server: link to the joining actor's hub and introduce members. */
+  private async onTopicRecord(record: TopicRecord): Promise<void> {
+    if (record.hub === this.id) return;
+    const topic = createTopicName(record.topic);
+    if (record.type === "leave") {
+      this.removeMember(topic, record.actorId);
+      return;
+    }
+    if (this.localMembers(topic).length === 0) return;
+    const link = await this.linkToHub(record.hub, record.routes);
+    link.attach(record.actorId);
+    this.addMember(topic, record.actorId);
+    await this.introduce(link, topic);
+  }
+
+  /** Exchange a topic's local members with the hub at the other end of `link`. */
+  private async introduce(link: PeerLink, topic: TopicName): Promise<void> {
+    const theirs = await this.transportEndpoint().post<ActorId[]>(
+      link.remoteHub!,
+      "TOPICINTRO",
+      { topic, actors: this.localMembers(topic) },
+    );
+    for (const actor of theirs) {
+      link.attach(actor);
+      this.addMember(topic, actor);
+    }
+  }
+
+    //#endregion
 
   //#region postalservice core
 
@@ -487,57 +658,32 @@ export class PostalService {
       await this.murder(payload);
     },
     TOPICUPDATE: async (payload: { delete: boolean; name: TopicName }) => {
-      const delmode = payload.delete;
       const topic = payload.name;
-
-      // Identify the actor performing the update
       const actorId = PostalService.lastSender as ActorId;
       if (!actorId) throw new Error("Cannot update topic: sender ID unknown");
-
-      // Update the registry and optionally handle signaling
-      if (delmode) {
-        PostalService.topicRegistry.get(topic)?.delete(actorId);
-        if (this.signalingClient) {
-          this.signalingClient.leaveTopic(actorId, topic);
-        }
-      } else {
-        if (!PostalService.topicRegistry.has(topic)) {
-          PostalService.topicRegistry.set(topic, new Set());
-        }
-        const registrySet = PostalService.topicRegistry.get(topic)!;
-        if (!registrySet.has(actorId)) {
-          registrySet.add(actorId);
-          if (PostalService.debugMode) {
-            // When in debug, skip local discovery to test signaling only
-            LogChannel.debug(
-              "postalservice",
-              `skipping local discovery for topic ${topic}`,
-            );
-            LogChannel.debug(
-              "postalservice",
-              `force creating local proxy for ${actorId}`,
-            );
-            const node = await this.getActorRemoteInfo(actorId);
-            this.createProxyActor(actorId, node.nodeId!, true);
-          }
-          if (this.signalingClient) {
-            const info = await this.getActorRemoteInfo(actorId);
-            if (!info.nodeId) {
-              throw new Error("Cannot subscribe to topic: nodeId unknown");
-            }
-            this.signalingRegister(actorId, topic, info.nodeId);
-          }
-        } else {
-          console.log("topics not aware of actor");
-        }
+      if (payload.delete) this.removeMember(topic, actorId);
+      else this.addMember(topic, actorId);
+      if (this.signalingClient) {
+        this.signalingClient.publish({
+          type: payload.delete ? "leave" : "join",
+          topic,
+          actorId,
+          hub: this.id,
+          routes: payload.delete ? [] : await this.publishedRoutes(),
+        });
       }
-
-      // Propagate contact updates only when not in debug mode
-      if (!PostalService.debugMode) {
-        const topicSet = PostalService.topicRegistry.get(topic);
-        if (!topicSet) throw new Error(`Topic ${topic} not found in registry`);
-        this.doTopicUpdate(topicSet, actorId, delmode);
+    },
+    /** A linked hub introduces its members of a topic; we answer with ours. */
+    TOPICINTRO: (payload: { topic: TopicName; actors: ActorId[] }) => {
+      const from = PostalService.lastSender;
+      const link = this.links().find((l) => l.remoteHub === from);
+      if (!link) throw new Error(`TOPICINTRO from unlinked hub ${from}`);
+      const ours = this.localMembers(payload.topic);
+      for (const actor of payload.actors) {
+        link.attach(actor);
+        this.addMember(payload.topic, actor);
       }
+      return ours;
     },
     // Hub-to-hub transport negotiation (link upgrades); see Transport.ts and Link.ts.
     TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),
@@ -560,33 +706,6 @@ export class PostalService {
       this.connectProxy(payload.actorId, payload.transport, payload.endpoint),
     DETACHPROXY: (payload: { actorId: ActorId }) =>
       this.detachProxy(payload.actorId),
-    ADDREMOTE: (
-      payload: {
-        actorId: ActorId;
-        topic: TopicName;
-        nodeId?: string;
-        nodeid?: string;
-      },
-    ) => {
-      console.log("ADDREMOTE");
-      const { actorId, topic } = payload;
-      const nodeId = payload.nodeId ?? payload.nodeid;
-      if (!nodeId) throw new Error("Missing Iroh node ID");
-      if (!PostalService.actors.has(actorId)) {
-        LogChannel.log(
-          "postalservice",
-          `addremote: Creating proxy for remote actor ${actorId} @ ${nodeId}`,
-        );
-        this.createProxyActor(actorId, nodeId, false);
-        PostalService.topicRegistry.get(topic)?.add(actorId);
-      } else {
-        LogChannel.log(
-          "postalservice",
-          "addremote: remote actor already exists",
-        );
-      }
-      return true;
-    },
   };
 
   setRootActor(
@@ -970,132 +1089,5 @@ export class PostalService {
   }
 
   //#endregion
-  private doTopicUpdate(
-    topicSet: Set<ActorId>,
-    updater: ActorId,
-    delmode: boolean,
-  ) {
-    if (PostalService.debugMode) {
-      return;
-    }
-    for (const actorId of topicSet) {
-      if (actorId === updater) continue;
-      const type = delmode ? "REMOVECONTACT" : "ADDCONTACT";
-      this.PostMessage({ target: actorId, type, payload: updater });
-      this.PostMessage({ target: updater, type, payload: actorId });
-    }
-  }
 
-  private async getActorRemoteInfo(
-    actorId: ActorId,
-  ): Promise<{ isRemote: boolean; nodeId?: string }> {
-    const actor = PostalService.actors.get(actorId);
-    if (!actor) return { isRemote: false };
-
-    let isRemote = false;
-    try {
-      isRemote = (actor.worker as any).isRemote === true ||
-        (actor.worker as any).constructor.name === "IrohWebWorker";
-    } catch {
-      isRemote = false;
-    }
-
-    let nodeId: string | undefined;
-    if (typeof (actor.worker as any).getIrohAddr === "function") {
-      try {
-        const addr = await (actor.worker as any).getIrohAddr();
-        nodeId = addr.nodeId;
-      } catch {
-        LogChannel.log("postalservice", `Failed to get nodeId for ${actorId}`);
-      }
-    }
-
-    return { isRemote, nodeId };
-  }
-
-  private signalingRegister(
-    localActorId: ActorId,
-    topic: TopicName,
-    nodeId: string,
-  ) {
-    if (!this.signalingClient) return;
-    this.signalingClient.joinTopic(localActorId, topic, nodeId);
-
-    this.signalingClient.onJoinTopic(topic, (remoteActorId, remoteNodeId) => {
-      if (!remoteNodeId) {
-        throw new Error("signaling msg didnt have nodeid, idk");
-      }
-      if (remoteNodeId && !PostalService.actors.has(remoteActorId)) {
-        LogChannel.log(
-          "postalservice",
-          `signaling: Creating proxy for remote actor ${remoteActorId}`,
-        );
-        this.createProxyActor(remoteActorId, remoteNodeId, false);
-        PostalService.topicRegistry.get(topic)?.add(remoteActorId);
-      }
-      PostalService.topicRegistry.get(topic)?.forEach(async (localActorId) => {
-        if (localActorId === remoteActorId) return;
-        this.PostMessage<typeof defaultActorApi>({
-          target: localActorId,
-          type: "ADDCONTACTNODE",
-          payload: {
-            actorId: remoteActorId,
-            topic: topic,
-            nodeid: remoteNodeId,
-          },
-        });
-        const localnodeid = await this.getActorRemoteInfo(localActorId);
-        if (!localnodeid.isRemote) {
-          throw new Error("this actor should have an irohnode but doesn't");
-        }
-        this.PostMessage<typeof defaultActorApi>({
-          target: remoteActorId,
-          type: "ADDCONTACTNODE",
-          payload: {
-            actorId: localActorId,
-            topic: topic,
-            nodeid: localnodeid.nodeId!,
-          },
-        });
-      });
-    });
-  }
-
-  /**
-   * Create a proxy actor (local or remote)
-   */
-  private createProxyActor(
-    actorId: ActorId,
-    nodeId: string,
-    local: boolean,
-  ) {
-    const previous = PostalService.actors.get(actorId);
-    if (local && !previous) throw new Error(`Missing actor ${actorId}`);
-    if (!local && previous) {
-      throw new Error(`Actor already registered: ${actorId}`);
-    }
-    //@ts-expect-error Legacy Iroh backend accepts endpoint descriptors as well as script URLs.
-    const proxy = new PostalService.WorkerClass({ nodeId }) as Worker;
-    if (previous) {
-      // Debug routing through Iroh does not transfer ownership of our own local actor.
-      previous.ownerWorker ??= previous.worker;
-      previous.worker.onmessage = null;
-      previous.worker = proxy;
-      previous.proxyTransport = "iroh";
-      previous.proxyEndpoint = { nodeId };
-      proxy.onmessage = (event) => {
-        void this.OnMessage(event.data).catch((error) =>
-          PostalService.onActorWorkerError?.(
-            new ErrorEvent("error", { error, message: String(error) }),
-          )
-        );
-      };
-      proxy.onerror = (event) => PostalService.onActorWorkerError?.(event);
-      return;
-    }
-    this.attachProxy(actorId, proxy, {
-      transport: "iroh",
-      endpoint: { nodeId },
-    });
-  }
 }

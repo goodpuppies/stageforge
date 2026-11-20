@@ -139,3 +139,57 @@ Deno.test("messages from unknown remote actors attach a route for replies", asyn
   cb.flush();
   assert(hb.routes.has(remote), "sender route attached");
 });
+
+/** Delivers on a microtask, for tests that need no control over ordering. */
+function autoPair(): [Carrier, Carrier] {
+  const make = () => ({
+    onmessage: null as ((data: unknown) => void) | null,
+    onclose: null as ((reason?: string) => void) | null,
+    peer: null as unknown as {
+      onmessage: ((d: unknown) => void) | null;
+      onclose: ((r?: string) => void) | null;
+    },
+    closed: false,
+    send(data: unknown) {
+      const copy = structuredClone(data);
+      queueMicrotask(() => this.peer.onmessage?.(copy));
+    },
+    close(reason?: string) {
+      if (this.closed) return;
+      this.closed = true;
+      queueMicrotask(() => this.peer.onclose?.(reason));
+    },
+  });
+  const a = make();
+  const b = make();
+  a.peer = b;
+  b.peer = a;
+  return [a, b];
+}
+
+Deno.test("two links to one hub: the one dialed by the smaller hub id is kept, routes move to it", async () => {
+  const { PostalService } = await import("../src/lib/PostalService.ts");
+  PostalService.actors.clear();
+  const postal = new PostalService();
+  const remote = host("remote");
+  const [a1, r1] = autoPair();
+  const [a2, r2] = autoPair();
+  // Link 1: the remote dialed us. Link 2: we dialed the remote.
+  new PeerLink(remote, r1, { dialed: true });
+  const first = await postal.link(a1);
+  const routed = createActorId(`routed@${crypto.randomUUID()}`);
+  first.attach(routed);
+  new PeerLink(remote, r2);
+  const kept = await postal.link(a2, { dialed: true });
+  const expectedDialer = remote.id < postal.id ? remote.id : postal.id;
+  assert(
+    kept.dialer === expectedDialer,
+    `kept dialer ${kept.dialer}, want ${expectedDialer}`,
+  );
+  assert(postal.links().length === 1, `links ${postal.links().length}`);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert(kept.routes().includes(routed), "route moved to the kept link");
+  assert(PostalService.actors.has(routed), "route still registered");
+  for (const link of postal.links()) link.close("done");
+  PostalService.actors.clear();
+});

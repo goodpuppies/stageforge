@@ -80,3 +80,26 @@ carrier's close) arrives. The hub with the smaller id leads upgrades; `upgrade()
 side asks it (`LINKUPGRADE`). A carrier that closes without a marker takes the link down and
 detaches its routes. JSON carriers (WebSockets) do not carry transfers or typed arrays nested in
 payloads.
+
+## Topics across hubs
+
+`PostMan.setTopic(name)` makes actors that share a topic contacts (`ADDCONTACT`). With
+`postal.initSignalingClient(url)`, membership reaches other hubs through the topic server
+(`submodules/petplayserver` in PetPlay), which relays every record to every client and keeps no
+state. A record is `{type: "join" | "leave", topic, actorId, hub, routes}`, where `routes` say how
+to reach the hub at all. Only routes registered as publishable go in, since the server is public:
+
+```ts
+postal.registerLinkCarrier({
+  kind: "iroh",
+  publishable: true,                        // a node id is safe to publish; a URL plus token is not
+  listen: (accept) => startEndpoint(accept), // resolves with the endpoint to publish
+  connect: (endpoint) => dial(endpoint),     // resolves with a Carrier
+});
+```
+
+A hub that hears a join for a topic it has members in links to the joining hub (one link per
+pair of hubs; a simultaneous double dial keeps the link dialed by the smaller hub id), attaches
+the actor, and exchanges the topic's members with that hub (`TOPICINTRO`), so members that
+joined before either hub knew the other also meet. Better transports are then negotiated over
+the link (`link.upgrade`), never advertised in records.

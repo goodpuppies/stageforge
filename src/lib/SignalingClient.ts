@@ -1,182 +1,86 @@
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 import type { ActorId } from "./types.ts";
 
-// Simple message types for the signaling server
-interface SignalingMessage {
+/**
+ * A topic record, relayed verbatim by the topic server to every connected client.
+ *
+ * `routes` say how to reach the actor's hub at all (a first, dumb connection). Only routes that
+ * are safe to publish belong here, such as an iroh node id; better transports are negotiated
+ * over the resulting link, never advertised. The server is public and deliberately minimal, so
+ * it can be replaced by a DHT.
+ */
+export type TopicRecord = {
   type: "join" | "leave";
-  actorId: ActorId;
   topic: string;
-  nodeId?: string;
+  actorId: ActorId;
+  hub: ActorId;
+  routes: Array<{ transport: string; endpoint: unknown }>;
+};
+
+function isTopicRecord(value: unknown): value is TopicRecord {
+  const record = value as Partial<TopicRecord> | null;
+  return !!record && (record.type === "join" || record.type === "leave") &&
+    typeof record.topic === "string" && typeof record.actorId === "string" &&
+    typeof record.hub === "string" && Array.isArray(record.routes);
 }
 
-LogChannel
-
-/**
- * A simple client for interacting with the signaling server
- * Handles topic join/leave messages
- */
+/** Connection to the topic server: publishes records and hands every record heard to `onRecord`. */
 export class SignalingClient {
   private ws: WebSocket | null = null;
-  private connected = false;
-  private messageQueue: SignalingMessage[] = [];
-  private topicCallbacks = new Map<string, Set<(actorId: ActorId, nodeId?: string) => void>>();
-  
-  /**
-   * Create a new SignalingClient
-   * @param serverUrl The WebSocket URL of the signaling server
-   */
-  constructor(private serverUrl: string) {}
-  
-  /**
-   * Connect to the signaling server
-   */
+  private connecting: Promise<void> | null = null;
+  private readonly queue: string[] = [];
+  onRecord: ((record: TopicRecord) => void) | null = null;
+
+  constructor(private readonly serverUrl: string) {}
+
   connect(): Promise<void> {
-    if (this.connected) {
-      return Promise.resolve();
-    }
-    
-    return new Promise((resolve, reject) => {
-      try {
-        this.ws = new WebSocket(this.serverUrl);
-        
-        this.ws.addEventListener("open", () => {
-          LogChannel.log("signaling", "Connected to signaling server");
-          this.connected = true;
-          
-          // Send any queued messages
-          this.messageQueue.forEach(msg => this.sendMessage(msg));
-          this.messageQueue = [];
-          
-          resolve();
-        });
-        
-        this.ws.addEventListener("message", (event) => {
-          LogChannel.log("signaling", "Received message");
-          try {
-            const data = JSON.parse(event.data) as SignalingMessage;
-            this.handleMessage(data);
-          } catch (error) {
-            LogChannel.log("signaling", "Error parsing message:", error);
-          }
-        });
-        
-        this.ws.addEventListener("close", () => {
-          LogChannel.log("signaling", "Disconnected from signaling server");
-          this.connected = false;
-          this.ws = null;
-        });
-        
-        this.ws.addEventListener("error", () => {
-          LogChannel.error("default", "WebSocket error using offline mode");
-          //reject(error);
-        });
-      } catch (error) {
-        LogChannel.log("signaling", "Error connecting to signaling server:", error);
-        reject(error);
-      }
+    if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
+    this.connecting ??= new Promise<void>((resolve) => {
+      const ws = new WebSocket(this.serverUrl);
+      this.ws = ws;
+      ws.addEventListener("open", () => {
+        LogChannel.log("signaling", "Connected to signaling server");
+        for (const text of this.queue.splice(0)) ws.send(text);
+        resolve();
+      });
+      ws.addEventListener("message", (event) => {
+        let record: unknown;
+        try {
+          record = JSON.parse(String(event.data));
+        } catch {
+          return;
+        }
+        if (isTopicRecord(record)) this.onRecord?.(record);
+      });
+      ws.addEventListener("close", () => {
+        LogChannel.log("signaling", "Disconnected from signaling server");
+        this.ws = null;
+        this.connecting = null;
+        resolve();
+      });
+      ws.addEventListener("error", () => {
+        LogChannel.error(
+          "default",
+          "Signaling server unreachable; topics stay local",
+        );
+      });
     });
+    return this.connecting;
   }
-  
-  /**
-   * Join a topic
-   * @param actorId The ID of the actor joining the topic
-   * @param topic The topic to join
-   * @param nodeId Optional Iroh node ID
-   */
-  joinTopic(actorId: ActorId, topic: string, nodeId?: string): void {
-    const message: SignalingMessage = {
-      type: "join",
-      actorId: actorId,
-      topic,
-      nodeId
-    };
-    
-    if (!this.connected) {
-      this.messageQueue.push(message);
-      this.connect().catch(error => {
-        LogChannel.log("signaling", "Failed to connect to signaling server:", error);
-      });
+
+  publish(record: TopicRecord): void {
+    const text = JSON.stringify(record);
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(text);
       return;
     }
-    
-    this.sendMessage(message);
+    this.queue.push(text);
+    void this.connect();
   }
-  
-  /**
-   * Leave a topic
-   * @param actorId The ID of the actor leaving the topic
-   * @param topic The topic to leave
-   */
-  leaveTopic(actorId: ActorId, topic: string): void {
-    const message: SignalingMessage = {
-      type: "leave",
-      actorId: actorId,
-      topic
-    };
-    
-    if (!this.connected) {
-      this.messageQueue.push(message);
-      this.connect().catch(error => {
-        LogChannel.log("signaling", "Failed to connect to signaling server:", error);
-      });
-      return;
-    }
-    
-    this.sendMessage(message);
-  }
-  
-  /**
-   * Register a callback for when an actor joins a topic
-   * @param topic The topic to watch
-   * @param callback The callback to call when an actor joins
-   */
-  onJoinTopic(topic: string, callback: (actorId: ActorId, nodeId?: string) => void): void {
-    if (!this.topicCallbacks.has(topic)) {
-      this.topicCallbacks.set(topic, new Set());
-    }
-    
-    this.topicCallbacks.get(topic)!.add(callback);
-  }
-  
-  /**
-   * Close the connection to the signaling server
-   */
+
   close(): void {
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-      this.connected = false;
-    }
-  }
-  
-  /**
-   * Send a message to the signaling server
-   */
-  private sendMessage(message: SignalingMessage): void {
-    LogChannel.log("signaling", "Sending message:", message);
-    if (this.ws && this.connected) {
-      this.ws.send(JSON.stringify(message));
-    } else {
-      this.messageQueue.push(message);
-    }
-  }
-  
-  /**
-   * Handle a message from the signaling server
-   */
-  private handleMessage(message: SignalingMessage): void {
-    if (message.type === "join") {
-      // An actor joined a topic
-      LogChannel.log("signaling", `Actor ${message.actorId} joined topic ${message.topic}`);
-      
-      // Call any callbacks for this topic
-      const callbacks = this.topicCallbacks.get(message.topic);
-      if (callbacks) {
-        callbacks.forEach(callback => callback(message.actorId, message.nodeId));
-      }
-    } else if (message.type === "leave") {
-      // An actor left a topic
-      LogChannel.log("signaling", `Actor ${message.actorId} left topic ${message.topic}`);
-    }
+    this.ws?.close();
+    this.ws = null;
+    this.connecting = null;
   }
 }

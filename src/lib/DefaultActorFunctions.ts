@@ -239,36 +239,4 @@ export const functions = {
       InternalPostMan.state.id,
     );
   },
-  ADDCONTACTNODE: async (
-    payload: { actorId: ActorId; topic: TopicName; nodeid: string },
-  ) => {
-    const InternalPostMan = internalPostMan();
-    // Only send ADDREMOTE if we haven't already added this address to our address book
-    if (!InternalPostMan.state.addressBook.has(payload.actorId)) {
-      try {
-        await PostMan.PostMessage({
-          target: System,
-          type: "ADDREMOTE",
-          payload: payload,
-        }, true);
-        InternalPostMan.state.addressBook.add(payload.actorId);
-        LogChannel.log(
-          "postmanNetwork",
-          "remote contact intro, added to addressbook",
-          InternalPostMan.state.addressBook,
-          "inside",
-          InternalPostMan.state.id,
-        );
-      } catch (error) {
-        console.error("Error in ADDCONTACTNODE callback:", error);
-      }
-    } else {
-      //console.warn("WARN Skipping duplicate ADDREMOTE for already known address:", payload.actorId);
-      LogChannel.log(
-        "postmanDEBUG",
-        "Skipping duplicate ADDREMOTE for already known address:",
-        payload.actorId,
-      );
-    }
-  },
 } as const;
