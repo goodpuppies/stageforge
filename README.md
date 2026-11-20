@@ -59,3 +59,24 @@ connect })`; replace the WebSocket listener's bind or advertised URL with
 messages until `onmessage` is set and close when either actor shuts down gracefully
 (`SHUTDOWN`). A MessagePort gives no signal if the peer's worker is terminated abruptly.
 `TRANSPORTS` on any actor lists its open channels.
+
+## Hub-to-hub links
+
+A `PostalService` (one per process or browser page) links to another hub over one carrier and
+routes remote actors over it. The carrier can be replaced by one negotiated over the link itself,
+without losing or reordering messages:
+
+```ts
+const link = await postal.link(carrierFromWebSocket(socket)); // or any { send, onmessage, onclose, close }
+link.attach(remoteActorId);           // local actors can now message it; replies route back
+await link.upgrade({ kinds: ["websocket"] });
+```
+
+Each hub has an id (`postal.id`) that other hubs address it by; locally `System` still means the
+hub. Messages from unknown remote actors attach a route automatically, so replies find their way.
+To switch carriers, each side sends a `switch` marker as its last frame on the old carrier and
+then sends only on the new one; a receiver holds new-carrier frames until the marker (or the old
+carrier's close) arrives. The hub with the smaller id leads upgrades; `upgrade()` on the other
+side asks it (`LINKUPGRADE`). A carrier that closes without a marker takes the link down and
+detaches its routes. JSON carriers (WebSockets) do not carry transfers or typed arrays nested in
+payloads.

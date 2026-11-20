@@ -16,6 +16,15 @@ import { PostMessage, runFunctions } from "./shared.ts";
 import { popTransferForPost, resolveActorRefsForClone } from "./utils.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 import { SignalingClient } from "./SignalingClient.ts";
+import { type Carrier, LINK_PURPOSE, type LinkHost, PeerLink } from "./Link.ts";
+import {
+  handleTransportCancel,
+  handleTransportConnect,
+  handleTransportOffer,
+  Transport,
+  type TransportEndpoint,
+  type TransportOffer,
+} from "./Transport.ts";
 import type { functions as defaultActorApi } from "./DefaultActorFunctions.ts";
 import {
   type ActorInspectInfo,
@@ -80,6 +89,9 @@ export class PostalService {
   private signalingClient: SignalingClient | null = null;
   private static mainInstance: PostalService | null = null;
   private static rootActor: RootActorConfig | null = null;
+  /** This hub's address for other hubs. Locally, `System` still means this hub. */
+  readonly id: ActorId = createActorId(`postal@${crypto.randomUUID()}`);
+  private readonly peerLinks = new Set<PeerLink>();
   private static rebootInProgress = false;
 
   // Performance Metrics
@@ -139,6 +151,12 @@ export class PostalService {
   // Constructor that accepts a custom Worker implementation
   constructor(customWorkerClass?: WorkerConstructor) {
     PostalService.mainInstance = this;
+    // A link upgrade negotiated by the far hub arrives as a channel for this purpose.
+    Transport.accept(LINK_PURPOSE, (channel) => {
+      const link = [...this.peerLinks].find((l) => l.remoteHub === channel.peer);
+      if (link) link.adopt(channel);
+      else channel.close("no link to that hub");
+    });
     if (customWorkerClass) {
       PostalService.WorkerClass = customWorkerClass;
       LogChannel.log("postalservice", "Using custom Worker implementation");
@@ -153,6 +171,58 @@ export class PostalService {
     this.workerRegistry.set(kind, workerClass);
     return this;
   }
+
+  /**
+   * Link this hub to another over `carrier` (see Link.ts). Resolves once both hubs know each
+   * other; route remote actors with `link.attach(actorId)`.
+   */
+  async link(carrier: Carrier): Promise<PeerLink> {
+    const link = new PeerLink(this.linkHost, carrier);
+    this.peerLinks.add(link);
+    await link.ready();
+    return link;
+  }
+
+  links(): PeerLink[] {
+    return [...this.peerLinks];
+  }
+
+  /** Negotiate transports as this hub (`Transport.open(peer, { endpoint })`). */
+  transportEndpoint(): TransportEndpoint {
+    return {
+      id: () => this.id,
+      post: <T>(
+        target: ActorId,
+        type: string,
+        payload: unknown,
+        transfer?: Transferable[],
+      ) =>
+        PostMessage(
+          {
+            address: { fm: this.id, to: target },
+            type,
+            payload,
+            ...(transfer?.length ? { transfer } : {}),
+          } as Message,
+          true,
+          this,
+        ) as Promise<T>,
+    };
+  }
+
+  private readonly linkHost: LinkHost = {
+    id: this.id,
+    transportEndpoint: () => this.transportEndpoint(),
+    hasRoute: (actorId) => PostalService.actors.has(actorId),
+    attachProxy: (actorId, worker, metadata) =>
+      this.attachProxy(actorId, worker, metadata),
+    detachProxy: (actorId) =>
+      PostalService.actors.get(actorId)?.ownership === "external"
+        ? this.detachProxy(actorId)
+        : false,
+    deliver: (message) => this.OnMessage(message),
+    forgetLink: (link) => this.peerLinks.delete(link),
+  };
 
   registerProxyTransport(kind: string, factory: ProxyTransportFactory): this {
     if (!kind.trim()) throw new Error("Proxy transport kind must not be empty");
@@ -469,6 +539,21 @@ export class PostalService {
         this.doTopicUpdate(topicSet, actorId, delmode);
       }
     },
+    // Hub-to-hub transport negotiation (link upgrades); see Transport.ts and Link.ts.
+    TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),
+    TRANSPORTCONNECT: (payload: { id: string; descriptor: unknown }) =>
+      handleTransportConnect(payload),
+    TRANSPORTCANCEL: (payload: { id: string }) => handleTransportCancel(payload),
+    /** The far hub asks this one, as the leader, to upgrade their link. */
+    LINKUPGRADE: async (
+      payload: { kinds?: string[]; params?: Record<string, unknown> } | null,
+    ) => {
+      const from = PostalService.lastSender;
+      const link = [...this.peerLinks].find((l) => l.remoteHub === from);
+      if (!link) throw new Error(`No link to ${from}`);
+      await link.upgrade({ kinds: payload?.kinds, params: payload?.params });
+      return true;
+    },
     ATTACHPROXY: (
       payload: { actorId: ActorId; transport: string; endpoint: unknown },
     ) =>
@@ -743,7 +828,10 @@ export class PostalService {
         address: { ...message.address, to: address },
       };
 
-      if (currentMessage.address.to === System) {
+      if (
+        currentMessage.address.to === System ||
+        currentMessage.address.to === this.id
+      ) {
         isSystemMessage = true;
         await runFunctions(currentMessage, this.functions, this);
       } else {

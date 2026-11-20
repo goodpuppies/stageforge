@@ -127,6 +127,7 @@ export type ChannelInfo = {
   purpose: string;
   peer: ActorId;
   role: "initiator" | "responder";
+  params: TransportParams;
 };
 
 /** One end of a negotiated transport. */
@@ -241,6 +242,8 @@ export type OpenOptions = {
   /** Kinds in preference order. Default: every registered kind, in registration order. */
   kinds?: string[];
   params?: TransportParams;
+  /** Negotiate as this endpoint instead of the current actor. */
+  endpoint?: TransportEndpoint;
 };
 
 type AcceptHandler = (channel: Channel) => void | Promise<void>;
@@ -253,28 +256,43 @@ type PendingResponder = {
 };
 const pendingResponders = new Map<string, PendingResponder>();
 
-function selfId(): ActorId {
-  const state = (PostMan as unknown as { state?: { id?: ActorId } }).state;
-  if (!state?.id) throw new Error("Transport requires an initialized actor");
-  return state.id;
-}
+/**
+ * Who negotiates: an actor (the default, through PostMan) or a PostalService hub, which
+ * negotiates hub-to-hub links under its own hub id.
+ */
+export type TransportEndpoint = {
+  id(): ActorId;
+  post<T>(
+    target: ActorId,
+    type: string,
+    payload: unknown,
+    transfer?: Transferable[],
+  ): Promise<T>;
+};
 
-function post<T>(
-  target: ActorId,
-  type: string,
-  payload: unknown,
-  transfer?: Transferable[],
-) {
-  return PostMan.PostMessage(
-    {
-      target,
-      type,
-      payload,
-      ...(transfer?.length ? { transfer } : {}),
-    } as never,
-    true,
-  ) as Promise<T>;
-}
+const actorEndpoint: TransportEndpoint = {
+  id() {
+    const state = (PostMan as unknown as { state?: { id?: ActorId } }).state;
+    if (!state?.id) throw new Error("Transport requires an initialized actor");
+    return state.id;
+  },
+  post<T>(
+    target: ActorId,
+    type: string,
+    payload: unknown,
+    transfer?: Transferable[],
+  ) {
+    return PostMan.PostMessage(
+      {
+        target,
+        type,
+        payload,
+        ...(transfer?.length ? { transfer } : {}),
+      } as never,
+      true,
+    ) as Promise<T>;
+  },
+};
 
 export const Transport = {
   /** Handle channels opened towards this actor for `purpose`. Returns an unregister function. */
@@ -291,6 +309,8 @@ export const Transport = {
     options: OpenOptions,
   ): Promise<Channel> {
     const peer = resolveActorId(peerRef);
+    const endpoint = options.endpoint ?? actorEndpoint;
+    const post = endpoint.post.bind(endpoint);
     const preferred = options.kinds ?? transportKinds();
     const offered: KindOffer[] = [];
     for (const name of preferred) {
@@ -307,7 +327,7 @@ export const Transport = {
     }
     const offer: TransportOffer = {
       id: crypto.randomUUID(),
-      from: selfId(),
+      from: endpoint.id(),
       purpose: options.purpose,
       params: options.params ?? {},
       locality: localLocality(),
@@ -324,6 +344,7 @@ export const Transport = {
       purpose: offer.purpose,
       peer,
       role: "initiator",
+      params: offer.params,
     };
     if (answer.listener === "responder") {
       let link: TransportLink;
@@ -420,6 +441,7 @@ function deliver(pending: PendingResponder, link: TransportLink): void {
       purpose: pending.offer.purpose,
       peer: pending.offer.from,
       role: "responder",
+      params: pending.offer.params,
     }, link),
   );
   const accept = acceptors.get(pending.offer.purpose);

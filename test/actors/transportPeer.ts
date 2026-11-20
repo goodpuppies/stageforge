@@ -3,6 +3,7 @@ import { actorState, type Channel, PostMan, Transport } from "../../src/mod.ts";
 const state = actorState({ name: "transport-peer" });
 const held = new Map<string, Channel>();
 const closes: Array<{ id: string; reason?: string }> = [];
+const seqs: number[] = [];
 
 function remember(channel: Channel) {
   held.set(channel.id, channel);
@@ -67,5 +68,16 @@ new PostMan(
       return true;
     },
     CLOSES: (_payload: null) => closes,
+    /** Record a sequence number; SEQS returns what arrived, in arrival order. */
+    SEQ: (n: number) => {
+      seqs.push(n);
+    },
+    SEQS: (_payload: null) => seqs,
+    /** Ask `peer` for its sequence, through whatever route this actor has to it. */
+    ASKSEQS: (payload: { peer: string }) =>
+      PostMan.PostMessage(
+        { target: payload.peer, type: "SEQS", payload: null },
+        true,
+      ),
   } as const,
 );
