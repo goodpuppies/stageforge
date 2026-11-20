@@ -9,6 +9,10 @@ import {
 import { Signal } from "./Signal.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 
+function isMessagePort(value: unknown): value is MessagePort {
+  return typeof MessagePort !== "undefined" && value instanceof MessagePort;
+}
+
 // Map to store callbacks by UUID
 const callbackMap = new Map<string, Signal<unknown>>();
 
@@ -172,6 +176,11 @@ export async function PostMessage(
   message = resolveActorRefsForClone(message);
 
   const transfer = popTransferForPost(message as Record<string, unknown>);
+  // A MessagePort cannot be cloned, so a hub relaying this message must transfer it again.
+  // Keep the ports in the message's own `transfer` field, where the relay looks for them.
+  if (ctx?.worker && transfer?.some(isMessagePort)) {
+    (message as { transfer?: Transferable[] }).transfer = transfer.filter(isMessagePort);
+  }
 
   if (cb) {
     // Generate a UUID for this callback

@@ -753,6 +753,7 @@ export class PostalService {
         );
         if (actor) {
           const cloneMessage = resolveActorRefsForClone(currentMessage);
+          // Ports a worker transferred arrive in `transfer` (see shared.ts PostMessage).
           const transfer = popTransferForPost(
             cloneMessage as Record<string, unknown>,
           );

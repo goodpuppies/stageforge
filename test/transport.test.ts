@@ -1,0 +1,207 @@
+import { PostalService } from "../src/lib/PostalService.ts";
+import { IPCWorker } from "../src/lib/IPCWorker.ts";
+import type { ActorId } from "../src/lib/types.ts";
+import { relation, webSocketTransport } from "../src/lib/Transport.ts";
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function timeout<T>(promise: Promise<T>, milliseconds = 10_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Timed out after ${milliseconds}ms`)),
+        milliseconds,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+type RoundTrip = { kind: string; id: string; echoes: unknown[] };
+
+async function withPeers(
+  kinds: [string | undefined, string | undefined],
+  run: (postal: PostalService, a: ActorId, b: ActorId) => Promise<void>,
+) {
+  PostalService.actors.clear();
+  const postal = new PostalService();
+  postal.registerWorker("process", IPCWorker);
+  const a = await timeout(
+    postal.add(
+      "./actors/transportPeer.ts",
+      import.meta.url,
+      undefined,
+      kinds[0],
+    ),
+    20_000,
+  );
+  const b = await timeout(
+    postal.add(
+      "./actors/transportPeer.ts",
+      import.meta.url,
+      undefined,
+      kinds[1],
+    ),
+    20_000,
+  );
+  try {
+    await run(postal, a, b);
+  } finally {
+    for (const id of [a, b]) {
+      await timeout(
+        postal.PostMessage(
+          { target: id, type: "SHUTDOWN", payload: null },
+          true,
+        ),
+        5_000,
+      )
+        .catch(() => {});
+      PostalService.actors.get(id)?.worker.terminate();
+    }
+    PostalService.actors.clear();
+  }
+}
+
+const call = <T>(
+  postal: PostalService,
+  target: ActorId,
+  type: string,
+  payload: unknown,
+) => timeout(postal.PostMessage({ target, type, payload }, true) as Promise<T>);
+
+const messages = [{ hello: "world", n: 3 }, "text", { bytes: [1, 2, 3, 250] }];
+
+Deno.test("thread actors negotiate a messageport and exchange data, bytes included", async () => {
+  await withPeers([undefined, undefined], async (postal, a, b) => {
+    const result = await call<RoundTrip>(postal, a, "ROUNDTRIP", {
+      peer: b,
+      messages,
+    });
+    assert(
+      result.kind === "messageport",
+      `expected messageport, got ${result.kind}`,
+    );
+    assert(
+      JSON.stringify(result.echoes) === JSON.stringify(messages),
+      JSON.stringify(result.echoes),
+    );
+  });
+});
+
+Deno.test("websocket can be requested between thread actors", async () => {
+  await withPeers([undefined, undefined], async (postal, a, b) => {
+    const result = await call<RoundTrip>(postal, a, "ROUNDTRIP", {
+      peer: b,
+      kinds: ["websocket"],
+      messages: [...messages, { big: 12345678901234567890n }],
+    });
+    assert(
+      result.kind === "websocket",
+      `expected websocket, got ${result.kind}`,
+    );
+    const echoes = result.echoes as Array<Record<string, unknown>>;
+    assert(
+      echoes[2] && JSON.stringify(echoes[2]) === JSON.stringify(messages[2]),
+      "binary echo",
+    );
+    assert(
+      echoes[3].big === 12345678901234567890n,
+      "BigInt survives the websocket",
+    );
+  });
+});
+
+Deno.test("a thread actor and a process actor fall back to websocket", async () => {
+  await withPeers([undefined, "process"], async (postal, a, b) => {
+    const result = await call<RoundTrip>(postal, a, "ROUNDTRIP", {
+      peer: b,
+      messages,
+    });
+    assert(
+      result.kind === "websocket",
+      `expected websocket, got ${result.kind}`,
+    );
+    assert(
+      JSON.stringify(result.echoes) === JSON.stringify(messages),
+      JSON.stringify(result.echoes),
+    );
+    // And the other direction: the process actor initiates.
+    const back = await call<RoundTrip>(postal, b, "ROUNDTRIP", {
+      peer: a,
+      messages,
+    });
+    assert(back.kind === "websocket", `expected websocket, got ${back.kind}`);
+  });
+});
+
+for (const kind of ["messageport", "websocket"]) {
+  Deno.test(`${kind}: closing one end closes the other with the reason`, async () => {
+    await withPeers([undefined, undefined], async (postal, a, b) => {
+      const result = await call<RoundTrip>(postal, a, "ROUNDTRIP", {
+        peer: b,
+        kinds: [kind],
+        messages: ["x"],
+        keep: true,
+      });
+      await call(postal, a, "CLOSE", { id: result.id, reason: "bye" });
+      let closes: Array<{ id: string; reason?: string }> = [];
+      for (let i = 0; i < 50 && closes.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        closes = await call(postal, b, "CLOSES", null);
+      }
+      assert(
+        closes.length === 1 && closes[0].id === result.id,
+        JSON.stringify(closes),
+      );
+      assert(closes[0].reason === "bye", `reason: ${closes[0].reason}`);
+    });
+  });
+}
+
+Deno.test("an offer for a purpose nobody accepts fails at the initiator", async () => {
+  await withPeers([undefined, undefined], async (postal, a, b) => {
+    const error = await call<string>(postal, a, "OPENBAD", { peer: b });
+    assert(error.includes("No transport acceptor"), error);
+  });
+});
+
+Deno.test("websocket tokens are single use", async () => {
+  const kind = webSocketTransport();
+  try {
+    const listening = await kind.listen({});
+    const first = await kind.connect(listening.descriptor, {});
+    const link = await listening.link;
+    let refused: unknown;
+    try {
+      await kind.connect(listening.descriptor, {});
+    } catch (error) {
+      refused = error;
+    }
+    assert(
+      refused instanceof Error && refused.message.includes("refused"),
+      String(refused),
+    );
+    first.close();
+    link.close();
+  } finally {
+    await kind.shutdown();
+  }
+});
+
+Deno.test("locality relation", () => {
+  const p = { runtime: "deno" as const, host: "h", process: "h:1:9" };
+  assert(relation(p, { ...p }) === "process", "same process");
+  assert(relation(p, { ...p, process: "h:2:9" }) === "host", "same host");
+  assert(
+    relation(p, { ...p, host: "g", process: "g:1:9" }) === "network",
+    "other host",
+  );
+  assert(
+    relation(p, { runtime: "browser", host: null, process: "browser:x" }) ===
+      "network",
+    "browser",
+  );
+});

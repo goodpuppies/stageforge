@@ -25,3 +25,37 @@ path uses the same ownership and response-routing implementation.
 
 A locally owned actor routed through an Iroh debug proxy retains its local ownership and
 original owner worker; normal shutdown/reload still reaches and releases that actor.
+
+## Negotiated transports
+
+Actors that can already message each other can negotiate a direct channel, using those ordinary
+messages as the signaling path. Negotiation never finds peers; topics and routes do that.
+
+```ts
+import { Transport } from "@goodpuppies/stageforge";
+
+// responder
+Transport.accept("rdp.input", (channel) => {
+  channel.onmessage = (event) => inject(event);
+});
+
+// initiator
+const channel = await Transport.open(peer, { purpose: "rdp.input" });
+channel.send({ x: 10, y: 20 });
+channel.close("done");
+```
+
+The responder picks the first kind in the initiator's preference list that both sides can use
+across their locality (same process, same host, network), and which side listens. Built-in kinds:
+
+| Kind | Reach | Notes |
+| --- | --- | --- |
+| `messageport` | same process | MessageChannel between thread actors; bypasses the hub; transfers ArrayBuffers |
+| `websocket` | host (loopback bind) or network | Deno listens on a lazily started server; single-use token per channel; binary frames for ArrayBuffers, JSON text otherwise |
+
+Add kinds with `registerTransportKind({ kind, listenReach, connectReach, preferListener, listen,
+connect })`; replace the WebSocket listener's bind or advertised URL with
+`registerTransportKind(webSocketTransport({ hostname, publicUrl, reach }))`. Channels buffer
+messages until `onmessage` is set and close when either actor shuts down gracefully
+(`SHUTDOWN`). A MessagePort gives no signal if the peer's worker is terminated abruptly.
+`TRANSPORTS` on any actor lists its open channels.

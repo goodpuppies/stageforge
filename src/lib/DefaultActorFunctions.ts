@@ -6,6 +6,14 @@ import {
   type TopicName,
 } from "./types.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import {
+  closeAllChannels,
+  handleTransportCancel,
+  handleTransportConnect,
+  handleTransportOffer,
+  listChannels,
+  type TransportOffer,
+} from "./Transport.ts";
 
 //default actor functions
 
@@ -130,6 +138,7 @@ export const functions = {
       payload,
       InternalPostMan.state.id,
     );
+    closeAllChannels();
     return true;
   },
   SHUTDOWN_AND_CLOSE: async (payload: unknown) => {
@@ -139,6 +148,7 @@ export const functions = {
       payload,
       InternalPostMan.state.id,
     );
+    closeAllChannels();
     // runFunctions posts the callback response after this function resolves.
     // Closing on the next task lets that acknowledgement reach the parent first.
     setTimeout(() => {
@@ -198,8 +208,15 @@ export const functions = {
       payload,
       InternalPostMan.state.id,
     );
+    closeAllChannels();
     globalThis.close();
   },
+  // Negotiated transports (see Transport.ts): the responder side of Transport.open.
+  TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),
+  TRANSPORTCONNECT: (payload: { id: string; descriptor: unknown }) =>
+    handleTransportConnect(payload),
+  TRANSPORTCANCEL: (payload: { id: string }) => handleTransportCancel(payload),
+  TRANSPORTS: (_payload: null) => listChannels(),
   ADDCONTACT: (payload: ActorId) => {
     const InternalPostMan = internalPostMan();
     InternalPostMan.state.addressBook.add(payload);
