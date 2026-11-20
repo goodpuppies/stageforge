@@ -18,8 +18,8 @@
  * ```
  *
  * Kinds are modules, registered per actor like worker wrappers are per hub
- * (`registerTransportKind`). `messageport` is registered by default; `websocket`
- * (`transports/webSocket.ts`) and application kinds are registered by the actors that use them.
+ * (`registerTransportKind`). `messageport` is registered by default; `websocket`, `webtransport`
+ * (`transports/`) and application kinds are registered by the actors that use them.
  *
  * Protocol, all as ordinary actor messages from initiator I to responder R:
  *
@@ -46,6 +46,12 @@ import {
 export * from "./transports/shared.ts";
 export { messagePortTransport };
 export { webSocketTransport, type WebSocketTransportOptions } from "./transports/webSocket.ts";
+export {
+  certificateHash,
+  type WebTransportCertificate,
+  webTransportTransport,
+  type WebTransportTransportOptions,
+} from "./transports/webTransport.ts";
 
 /** Where an actor runs. `process` is unique per OS process (or per browser worker). */
 export type Locality = {

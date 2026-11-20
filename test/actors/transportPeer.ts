@@ -5,6 +5,8 @@ import {
   registerTransportKind,
   Transport,
   webSocketTransport,
+  type WebTransportCertificate,
+  webTransportTransport,
 } from "../../src/mod.ts";
 
 const state = actorState({ name: "transport-peer" });
@@ -14,7 +16,8 @@ const seqs: number[] = [];
 
 function remember(transport: Transport) {
   held.set(transport.id, transport);
-  messages(transport).onclose = (reason) => closes.push({ id: transport.id, reason });
+  messages(transport).onclose = (reason) =>
+    closes.push({ id: transport.id, reason });
 }
 
 new PostMan(
@@ -30,7 +33,8 @@ new PostMan(
       // The raw connection, no message layer: echo what arrives, uppercased.
       Transport.accept("raw-echo", (transport) => {
         const socket = transport.connection as WebSocket;
-        socket.onmessage = (event) => socket.send(String(event.data).toUpperCase());
+        socket.onmessage = (event) =>
+          socket.send(String(event.data).toUpperCase());
       });
       Transport.accept("echo", (transport) => {
         remember(transport);
@@ -88,6 +92,13 @@ new PostMan(
       return true;
     },
     CLOSES: (_payload: null) => closes,
+    /** Accept (with a certificate) or connect (without) over webtransport too. */
+    USEWEBTRANSPORT: (payload: { certificate?: WebTransportCertificate }) => {
+      registerTransportKind(
+        webTransportTransport({ certificate: payload.certificate }),
+      );
+      return true;
+    },
     /** Record a sequence number; SEQS returns what arrived, in arrival order. */
     SEQ: (n: number) => {
       seqs.push(n);
@@ -120,7 +131,11 @@ new PostMan(
       socket.send("plain text");
       const echoed = await reply;
       transport.close("bye");
-      return { kind: transport.kind, isSocket: socket instanceof WebSocket, echoed };
+      return {
+        kind: transport.kind,
+        isSocket: socket instanceof WebSocket,
+        echoed,
+      };
     },
     /** Ask `peer` for its sequence, through whatever route this actor has to it. */
     ASKSEQS: (payload: { peer: string }) =>
