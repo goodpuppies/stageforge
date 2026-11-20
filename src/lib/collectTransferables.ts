@@ -1,3 +1,8 @@
+
+/** Browsers define SharedArrayBuffer only on cross-origin-isolated pages. */
+function isSharedArrayBuffer(value: unknown): boolean {
+  return typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer;
+}
 /**
  * Deep-scan a structured-clone-style tree and collect unique `ArrayBuffer` instances
  * for use with `postMessage(..., transferList)`. Skips `SharedArrayBuffer`.
@@ -14,10 +19,10 @@ export function collectTransferables(value: unknown): Transferable[] {
       return;
     }
     if (ArrayBuffer.isView(v)) {
-      const buf = v.buffer;
-      if (buf instanceof SharedArrayBuffer) {
+      if (isSharedArrayBuffer(v.buffer)) {
         return;
       }
+      const buf = v.buffer as ArrayBuffer;
       if (!seen.has(buf)) {
         seen.add(buf);
         out.push(buf);

@@ -7,6 +7,10 @@ import {
   type ActorRefBase,
   type MessageType
 } from "./types.ts";
+/** Browsers define SharedArrayBuffer only on cross-origin-isolated pages. */
+function isSharedArrayBuffer(value: unknown): boolean {
+  return typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer;
+}
 
 export function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(() => resolve(), ms));
@@ -59,7 +63,7 @@ export function resolveActorRefsForClone<T>(value: T): T {
   }
   if (
     value instanceof ArrayBuffer ||
-    value instanceof SharedArrayBuffer ||
+    isSharedArrayBuffer(value) ||
     ArrayBuffer.isView(value)
   ) {
     return value;
@@ -90,7 +94,7 @@ export function processBigInts(data: any): any {
   }
   // Typed arrays / buffers / DataView must not be walked (indices → plain objects).
   if (
-    data instanceof ArrayBuffer || data instanceof SharedArrayBuffer ||
+    data instanceof ArrayBuffer || isSharedArrayBuffer(data) ||
     ArrayBuffer.isView(data)
   ) {
     return data;
