@@ -1,26 +1,26 @@
-import { actorState, type Channel, PostMan, Transport } from "../../src/mod.ts";
+import { actorState, PostMan, Transport } from "../../src/mod.ts";
 
 const state = actorState({ name: "transport-peer" });
-const held = new Map<string, Channel>();
+const held = new Map<string, Transport>();
 const closes: Array<{ id: string; reason?: string }> = [];
 const seqs: number[] = [];
 
-function remember(channel: Channel) {
-  held.set(channel.id, channel);
-  channel.onclose = (reason) => closes.push({ id: channel.id, reason });
+function remember(transport: Transport) {
+  held.set(transport.id, transport);
+  transport.onclose = (reason) => closes.push({ id: transport.id, reason });
 }
 
 new PostMan(
   state,
   {
     __INIT__: () => {
-      // Echo every message back on the channel it came from.
-      Transport.accept("echo", (channel) => {
-        remember(channel);
-        channel.onmessage = (data) => channel.send(data);
+      // Echo every message back on the transport it came from.
+      Transport.accept("echo", (transport) => {
+        remember(transport);
+        transport.onmessage = (data) => transport.send(data);
       });
     },
-    /** Open an echo channel to `peer`, send each message and collect the echoes. */
+    /** Open an echo transport to `peer`, send each message and collect the echoes. */
     ROUNDTRIP: async (
       payload: {
         peer: string;
@@ -29,14 +29,14 @@ new PostMan(
         keep?: boolean;
       },
     ) => {
-      const channel = await Transport.open(payload.peer, {
+      const transport = await Transport.open(payload.peer, {
         purpose: "echo",
         kinds: payload.kinds,
       });
-      remember(channel);
+      remember(transport);
       const echoes: unknown[] = [];
       const done = new Promise<void>((resolve) => {
-        channel.onmessage = (data) => {
+        transport.onmessage = (data) => {
           echoes.push(
             data instanceof Uint8Array || data instanceof ArrayBuffer
               ? { bytes: [...new Uint8Array(data as ArrayBuffer)] }
@@ -48,12 +48,12 @@ new PostMan(
       for (const message of payload.messages) {
         if (message && typeof message === "object" && "bytes" in message) {
           const bytes = new Uint8Array((message as { bytes: number[] }).bytes);
-          channel.send(bytes, [bytes.buffer]);
-        } else channel.send(message);
+          transport.send(bytes, [bytes.buffer]);
+        } else transport.send(message);
       }
       await done;
-      if (!payload.keep) channel.close("done");
-      return { kind: channel.info.kind, id: channel.id, echoes };
+      if (!payload.keep) transport.close("done");
+      return { kind: transport.info.kind, id: transport.id, echoes };
     },
     OPENBAD: async (payload: { peer: string }) => {
       try {

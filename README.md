@@ -28,21 +28,22 @@ original owner worker; normal shutdown/reload still reaches and releases that ac
 
 ## Negotiated transports
 
-Actors that can already message each other can negotiate a direct channel, using those ordinary
-messages as the signaling path. Negotiation never finds peers; topics and routes do that.
+Actors that can already message each other can negotiate a direct connection, a `Transport`,
+using those ordinary messages as the signaling path. Negotiation never finds peers; topics do
+that.
 
 ```ts
 import { Transport } from "@goodpuppies/stageforge";
 
 // responder
-Transport.accept("rdp.input", (channel) => {
-  channel.onmessage = (event) => inject(event);
+Transport.accept("rdp.input", (transport) => {
+  transport.onmessage = (event) => inject(event);
 });
 
 // initiator
-const channel = await Transport.open(peer, { purpose: "rdp.input" });
-channel.send({ x: 10, y: 20 });
-channel.close("done");
+const transport = await Transport.open(peer, { purpose: "rdp.input" });
+transport.send({ x: 10, y: 20 });
+transport.close("done");
 ```
 
 The responder picks the first kind in the initiator's preference list that both sides can use
@@ -51,46 +52,26 @@ across their locality (same process, same host, network), and which side listens
 | Kind | Reach | Notes |
 | --- | --- | --- |
 | `messageport` | same process | MessageChannel between thread actors; bypasses the hub; transfers ArrayBuffers |
-| `websocket` | host (loopback bind) or network | Deno listens on a lazily started server; single-use token per channel; binary frames for ArrayBuffers, JSON text otherwise |
+| `websocket` | host (loopback bind) or network | Deno listens on a lazily started server; single-use token per transport; binary frames for ArrayBuffers, JSON text otherwise |
 
 Add kinds with `registerTransportKind({ kind, listenReach, connectReach, preferListener, listen,
 connect })`; replace the WebSocket listener's bind or advertised URL with
-`registerTransportKind(webSocketTransport({ hostname, publicUrl, reach }))`. Channels buffer
+`registerTransportKind(webSocketTransport({ hostname, publicUrl, reach }))`. Transports buffer
 messages until `onmessage` is set and close when either actor shuts down gracefully
 (`SHUTDOWN`). A MessagePort gives no signal if the peer's worker is terminated abruptly.
-`TRANSPORTS` on any actor lists its open channels.
+`TRANSPORTS` on any actor lists its open transports.
 
-## Hub-to-hub links
-
-A `PostalService` (one per process or browser page) links to another hub over one carrier and
-routes remote actors over it. The carrier can be replaced by one negotiated over the link itself,
-without losing or reordering messages:
-
-```ts
-const link = await postal.link(carrierFromWebSocket(socket)); // or any { send, onmessage, onclose, close }
-link.attach(remoteActorId);           // local actors can now message it; replies route back
-await link.upgrade({ kinds: ["websocket"] });
-```
-
-Each hub has an id (`postal.id`) that other hubs address it by; locally `System` still means the
-hub. Messages from unknown remote actors attach a route automatically, so replies find their way.
-To switch carriers, each side sends a `switch` marker as its last frame on the old carrier and
-then sends only on the new one; a receiver holds new-carrier frames until the marker (or the old
-carrier's close) arrives. The hub with the smaller id leads upgrades; `upgrade()` on the other
-side asks it (`LINKUPGRADE`). A carrier that closes without a marker takes the link down and
-detaches its routes. JSON carriers (WebSockets) do not carry transfers or typed arrays nested in
-payloads.
-
-## Topics across hubs
+## Topics and remote actors
 
 `PostMan.setTopic(name)` makes actors that share a topic contacts (`ADDCONTACT`). With
-`postal.initSignalingClient(url)`, membership reaches other hubs through the topic server
-(`submodules/petplayserver` in PetPlay), which relays every record to every client and keeps no
-state. A record is `{type: "join" | "leave", topic, actorId, hub, routes}`, where `routes` say how
-to reach the hub at all. Only routes registered as publishable go in, since the server is public:
+`postal.initSignalingClient(url)`, membership also reaches other processes through the topic
+server (`submodules/petplayserver` in PetPlay), which relays every record to every client and
+keeps nothing. A record is `{type: "join" | "leave", topic, actorId, routes}`, where `routes` say
+how to reach the actor's process at all. Each process has one remote carrier, and its endpoint
+goes in public records, so it must be safe to publish:
 
 ```ts
-postal.registerLinkCarrier({
+postal.registerRemoteCarrier({
   kind: "iroh",
   publishable: true,                        // a node id is safe to publish; a URL plus token is not
   listen: (accept) => startEndpoint(accept), // resolves with the endpoint to publish
@@ -98,8 +79,13 @@ postal.registerLinkCarrier({
 });
 ```
 
-A hub that hears a join for a topic it has members in links to the joining hub (one link per
-pair of hubs; a simultaneous double dial keeps the link dialed by the smaller hub id), attaches
-the actor, and exchanges the topic's members with that hub (`TOPICINTRO`), so members that
-joined before either hub knew the other also meet. Better transports are then negotiated over
-the link (`link.upgrade`), never advertised in records.
+A process that hears a join for a topic it has members in dials the joining actor's endpoint (one
+connection per remote process), routes the actor over it, and sends its own members' records
+along, since the late joiner cannot have heard them. Members are also re-announced every 15 s
+(`initSignalingClient(url, { reannounceMs })`) for the race where neither side heard the other.
+
+A connection carries ordinary actor messages with their own addresses. A message from an actor
+with no route here teaches the reply route; a message for an actor that is not local is dropped,
+so a connection never relays. Remote actors are reached from actors, not from the hub itself.
+JSON carriers keep BigInts, `Uint8Array`s and `ArrayBuffer`s (bytes as base64) but no transfers.
+Better paths are negotiated between the actors afterwards (`Transport.open`), never advertised.

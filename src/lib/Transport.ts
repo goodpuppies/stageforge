@@ -2,14 +2,14 @@
  * Negotiated transports between actors.
  *
  * Two actors that can already message each other (a local Worker, an IPC child, a remote proxy)
- * use those ordinary messages to agree on a second, direct channel: a MessagePort between
+ * use those ordinary messages to agree on a second, direct path: a MessagePort between
  * threads, a WebSocket to another host or a browser, and later Unix sockets, WebTransport or
  * iroh. Negotiation never discovers peers; that is what topics are for.
  *
  * ```ts
- * Transport.accept("rdp.input", (channel) => { channel.onmessage = (event) => inject(event) });
- * const channel = await Transport.open(peer, { purpose: "rdp.input" });
- * channel.send({ x: 10, y: 20 });
+ * Transport.accept("rdp.input", (transport) => { transport.onmessage = (event) => inject(event) });
+ * const transport = await Transport.open(peer, { purpose: "rdp.input" });
+ * transport.send({ x: 10, y: 20 });
  * ```
  *
  * Protocol, all as ordinary actor messages from initiator I to responder R:
@@ -22,8 +22,9 @@
  *    objects, such as a MessagePort, that a reply cannot), and R connects.
  * 4. If I fails after R started listening, I sends `TRANSPORTCANCEL {id}`.
  *
- * Kinds only move frames. The channel layer adds data/close framing, buffering until the
- * receiver sets `onmessage`, and closing every channel when the actor shuts down.
+ * A `Transport` is one end of such a path. Kinds only move frames; the `Transport` adds data and
+ * close framing, buffers until the receiver sets `onmessage`, and is closed when its actor shuts
+ * down.
  */
 import { PostMan } from "./PostMan.ts";
 import { type ActorId, resolveActorId } from "./types.ts";
@@ -119,9 +120,9 @@ registerTransportKind(messagePortTransport());
 registerTransportKind(webSocketTransport());
 
 // ---------------------------------------------------------------------------------------------
-// Channels
+// Transports
 
-export type ChannelInfo = {
+export type TransportInfo = {
   id: string;
   kind: string;
   purpose: string;
@@ -131,7 +132,81 @@ export type ChannelInfo = {
 };
 
 /** One end of a negotiated transport. */
-export class Channel {
+export class Transport {
+  /** Handle transports opened towards this actor for `purpose`. Returns an unregister function. */
+  static accept(purpose: string, handler: AcceptHandler): () => void {
+    acceptors.set(purpose, handler);
+    return () => {
+      if (acceptors.get(purpose) === handler) acceptors.delete(purpose);
+    };
+  }
+
+  /** Negotiate a transport to `peer` over the existing actor route. */
+  static async open(
+    peerRef: ActorId | string | object,
+    options: OpenOptions,
+  ): Promise<Transport> {
+    const peer = resolveActorId(peerRef);
+    const endpoint = actorEndpoint;
+    const post = endpoint.post.bind(endpoint);
+    const preferred = options.kinds ?? transportKinds();
+    const offered: KindOffer[] = [];
+    for (const name of preferred) {
+      const kind = kinds.get(name);
+      if (!kind) continue;
+      offered.push({
+        kind: name,
+        listen: kind.listenReach(),
+        connect: kind.connectReach(),
+      });
+    }
+    if (offered.length === 0) {
+      throw new Error("No usable transport kinds registered");
+    }
+    const offer: TransportOffer = {
+      id: crypto.randomUUID(),
+      from: endpoint.id(),
+      purpose: options.purpose,
+      params: options.params ?? {},
+      locality: localLocality(),
+      kinds: offered,
+    };
+    const answer = await post<TransportAnswer>(peer, "TRANSPORTOFFER", offer);
+    const kind = kinds.get(answer.kind);
+    if (!kind) {
+      throw new Error(`Peer chose unknown transport kind ${answer.kind}`);
+    }
+    const info: TransportInfo = {
+      id: offer.id,
+      kind: answer.kind,
+      purpose: offer.purpose,
+      peer,
+      role: "initiator",
+      params: offer.params,
+    };
+    if (answer.listener === "responder") {
+      let link: TransportLink;
+      try {
+        link = await kind.connect(answer.descriptor, offer.params);
+      } catch (error) {
+        void post(peer, "TRANSPORTCANCEL", { id: offer.id }).catch(() => {});
+        throw error;
+      }
+      return track(new Transport(info, link));
+    }
+    const listening = await kind.listen(offer.params);
+    try {
+      await post(peer, "TRANSPORTCONNECT", {
+        id: offer.id,
+        descriptor: listening.descriptor,
+      }, listening.transfer);
+    } catch (error) {
+      listening.cancel();
+      throw error;
+    }
+    return track(new Transport(info, await listening.link));
+  }
+
   readonly closed: Promise<string | undefined>;
   #onmessage: ((data: unknown) => void) | null = null;
   #pending: unknown[] = [];
@@ -140,7 +215,7 @@ export class Channel {
   onclose: ((reason?: string) => void) | null = null;
 
   constructor(
-    readonly info: ChannelInfo,
+    readonly info: TransportInfo,
     private readonly link: TransportLink,
   ) {
     this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
@@ -176,7 +251,7 @@ export class Channel {
   }
 
   send(data: unknown, transfer?: Transferable[]): void {
-    if (this.#isClosed) throw new Error(`Channel ${this.info.id} is closed`);
+    if (this.#isClosed) throw new Error(`Transport ${this.info.id} is closed`);
     this.link.send({ t: "d", d: data }, transfer);
   }
 
@@ -193,7 +268,7 @@ export class Channel {
   #finish(reason: string | undefined, local = false): void {
     if (this.#isClosed) return;
     this.#isClosed = true;
-    openChannels.delete(this);
+    openTransports.delete(this);
     if (local) queueMicrotask(() => this.link.close());
     else this.link.close();
     this.onclose?.(reason);
@@ -201,20 +276,20 @@ export class Channel {
   }
 }
 
-const openChannels = new Set<Channel>();
+const openTransports = new Set<Transport>();
 
-function track(channel: Channel): Channel {
-  openChannels.add(channel);
-  return channel;
+function track(transport: Transport): Transport {
+  openTransports.add(transport);
+  return transport;
 }
 
-/** Close every channel this actor holds. Runs on actor shutdown. */
-export function closeAllChannels(reason = "actor shutdown"): void {
-  for (const channel of [...openChannels]) channel.close(reason);
+/** Close every transport this actor holds. Runs on actor shutdown. */
+export function closeAllTransports(reason = "actor shutdown"): void {
+  for (const transport of [...openTransports]) transport.close(reason);
 }
 
-export function listChannels(): ChannelInfo[] {
-  return [...openChannels].map((channel) => ({ ...channel.info }));
+export function listTransports(): TransportInfo[] {
+  return [...openTransports].map((transport) => ({ ...transport.info }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -242,11 +317,9 @@ export type OpenOptions = {
   /** Kinds in preference order. Default: every registered kind, in registration order. */
   kinds?: string[];
   params?: TransportParams;
-  /** Negotiate as this endpoint instead of the current actor. */
-  endpoint?: TransportEndpoint;
 };
 
-type AcceptHandler = (channel: Channel) => void | Promise<void>;
+type AcceptHandler = (transport: Transport) => void | Promise<void>;
 const acceptors = new Map<string, AcceptHandler>();
 
 type PendingResponder = {
@@ -260,7 +333,7 @@ const pendingResponders = new Map<string, PendingResponder>();
  * Who negotiates: an actor (the default, through PostMan) or a PostalService hub, which
  * negotiates hub-to-hub links under its own hub id.
  */
-export type TransportEndpoint = {
+type TransportEndpoint = {
   id(): ActorId;
   post<T>(
     target: ActorId,
@@ -294,81 +367,6 @@ const actorEndpoint: TransportEndpoint = {
   },
 };
 
-export const Transport = {
-  /** Handle channels opened towards this actor for `purpose`. Returns an unregister function. */
-  accept(purpose: string, handler: AcceptHandler): () => void {
-    acceptors.set(purpose, handler);
-    return () => {
-      if (acceptors.get(purpose) === handler) acceptors.delete(purpose);
-    };
-  },
-
-  /** Negotiate a channel to `peer` over the existing actor route. */
-  async open(
-    peerRef: ActorId | string | object,
-    options: OpenOptions,
-  ): Promise<Channel> {
-    const peer = resolveActorId(peerRef);
-    const endpoint = options.endpoint ?? actorEndpoint;
-    const post = endpoint.post.bind(endpoint);
-    const preferred = options.kinds ?? transportKinds();
-    const offered: KindOffer[] = [];
-    for (const name of preferred) {
-      const kind = kinds.get(name);
-      if (!kind) continue;
-      offered.push({
-        kind: name,
-        listen: kind.listenReach(),
-        connect: kind.connectReach(),
-      });
-    }
-    if (offered.length === 0) {
-      throw new Error("No usable transport kinds registered");
-    }
-    const offer: TransportOffer = {
-      id: crypto.randomUUID(),
-      from: endpoint.id(),
-      purpose: options.purpose,
-      params: options.params ?? {},
-      locality: localLocality(),
-      kinds: offered,
-    };
-    const answer = await post<TransportAnswer>(peer, "TRANSPORTOFFER", offer);
-    const kind = kinds.get(answer.kind);
-    if (!kind) {
-      throw new Error(`Peer chose unknown transport kind ${answer.kind}`);
-    }
-    const info: ChannelInfo = {
-      id: offer.id,
-      kind: answer.kind,
-      purpose: offer.purpose,
-      peer,
-      role: "initiator",
-      params: offer.params,
-    };
-    if (answer.listener === "responder") {
-      let link: TransportLink;
-      try {
-        link = await kind.connect(answer.descriptor, offer.params);
-      } catch (error) {
-        void post(peer, "TRANSPORTCANCEL", { id: offer.id }).catch(() => {});
-        throw error;
-      }
-      return track(new Channel(info, link));
-    }
-    const listening = await kind.listen(offer.params);
-    try {
-      await post(peer, "TRANSPORTCONNECT", {
-        id: offer.id,
-        descriptor: listening.descriptor,
-      }, listening.transfer);
-    } catch (error) {
-      listening.cancel();
-      throw error;
-    }
-    return track(new Channel(info, await listening.link));
-  },
-};
 
 /** Responder side of `TRANSPORTOFFER`. */
 export async function handleTransportOffer(
@@ -434,8 +432,8 @@ export function handleTransportCancel(payload: { id: string }): true {
 
 function deliver(pending: PendingResponder, link: TransportLink): void {
   pendingResponders.delete(pending.offer.id);
-  const channel = track(
-    new Channel({
+  const transport = track(
+    new Transport({
       id: pending.offer.id,
       kind: pending.kind.kind,
       purpose: pending.offer.purpose,
@@ -446,16 +444,16 @@ function deliver(pending: PendingResponder, link: TransportLink): void {
   );
   const accept = acceptors.get(pending.offer.purpose);
   if (!accept) {
-    channel.close(
+    transport.close(
       `No transport acceptor for purpose "${pending.offer.purpose}"`,
     );
     return;
   }
-  Promise.resolve(accept(channel)).catch((error) => {
+  Promise.resolve(accept(transport)).catch((error) => {
     console.error(
       `[stageforge] transport acceptor "${pending.offer.purpose}" failed:`,
       error,
     );
-    channel.close("acceptor failed");
+    transport.close("acceptor failed");
   });
 }

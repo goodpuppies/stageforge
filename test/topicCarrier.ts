@@ -1,7 +1,7 @@
-/** A publishable WebSocket link carrier for tests only (real deployments publish iroh ids). */
-import { carrierFromWebSocket, type LinkCarrierKind } from "../src/mod.ts";
+/** A publishable WebSocket remote carrier for tests only (real deployments publish iroh ids). */
+import { carrierFromWebSocket, type RemoteCarrierKind } from "../src/mod.ts";
 
-export function testWebSocketCarrier(): LinkCarrierKind {
+export function testWebSocketCarrier(): RemoteCarrierKind {
   return {
     kind: "test-ws",
     publishable: true,
