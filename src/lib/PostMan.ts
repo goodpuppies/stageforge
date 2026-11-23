@@ -16,7 +16,7 @@ import { functions } from "./DefaultActorFunctions.ts";
 import { PostMessage, runFunctions } from "./shared.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 
-function createActorRef<T extends GenericActorFunctions>(
+export function createActorRef<T extends GenericActorFunctions = GenericActorFunctions>(
   actorId: ActorId,
 ): ActorRef<T> {
   const ref = {
@@ -64,11 +64,16 @@ function createActorRef<T extends GenericActorFunctions>(
   }) as unknown as ActorRef<T>;
 }
 
+/** Alias matching stageforge 0.3.0's `createActorClient<T>`. */
+export const createActorClient = createActorRef;
+
 export class PostMan {
   private static addressBook: Set<ActorId>;
   private static functions = functions as GenericActorFunctions;
   static worker: Worker = self as unknown as Worker;
   private static state: BaseState;
+  /** Sender `ActorId` (or `System`) of the message currently being dispatched. */
+  public static sender?: ActorId;
 
   constructor(
     actorState: Record<string, any> & BaseState,
@@ -86,6 +91,7 @@ export class PostMan {
 
     // Set up message handler
     PostMan.worker.onmessage = (event: MessageEvent) => {
+      PostMan.sender = (event.data as { address?: { fm?: ActorId } })?.address?.fm;
       // runFunctions already reports dispatch failures to the caller; this is the
       // last net so a rejection can never surface as an unhandled worker error.
       void runFunctions(event.data, PostMan.functions, PostMan).catch(
@@ -191,15 +197,22 @@ export class PostMan {
     PostMan.state.topics.delete(createTopicName(topic));
   }
 
+  /** Wrap any known `ActorId` in a typed `ActorRef<T>` proxy (supports `.ADDCONTACT`, etc.). */
+  static client<T extends GenericActorFunctions = GenericActorFunctions>(
+    actorId: ActorId,
+  ): ActorRef<T> {
+    return createActorRef<T>(resolveActorId(actorId));
+  }
+
   static PostMessage<
-    T extends Record<string, (payload: any) => any>,
+    T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb: true): Promise<ReturnFrom<T, typeof message>>;
   static PostMessage<
-    T extends Record<string, (payload: any) => any>,
+    T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb?: false | undefined): void;
   // Implementation
   static PostMessage<
-    T extends Record<string, (payload: any) => any>,
+    T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb?: boolean): any {
     if ("target" in message) {
       const target = message.target;

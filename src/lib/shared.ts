@@ -154,6 +154,10 @@ export async function PostMessage(
     return Promise.all(promises);
   }
 
+  if (message.payload === undefined) {
+    message = { ...message, payload: null };
+  }
+
   message = StandardizeAddress(message, ctx);
 
   if (Array.isArray(message.address.to)) {

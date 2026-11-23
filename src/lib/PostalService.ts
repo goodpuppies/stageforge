@@ -1027,21 +1027,33 @@ export class PostalService {
   };
 
   PostMessage<
-    T extends Record<string, (payload: any) => any>,
+    T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb: true): Promise<ReturnFrom<T, typeof message>>;
   PostMessage<
-    T extends Record<string, (payload: any) => any>,
+    T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb?: false | undefined): void;
   // Implementation
   PostMessage<
-    T extends Record<string, (payload: any) => any>,
+    T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb?: boolean): any {
+    if (message.payload === undefined) {
+      message = { ...message, payload: null };
+    }
     const perfLogStartTime = PostalService._isPerfLoggingPhysicallyOn
       ? performance.now()
       : 0;
     const actualTarget = Array.isArray(message.target)
       ? message.target.map((target) => resolveActorId(target))
       : resolveActorId(message.target); // or however target is determined
+    if (Array.isArray(actualTarget)) {
+      if (cb) {
+        return Promise.reject(new Error("Cannot use callback with multiple targets"));
+      }
+      for (const target of actualTarget) {
+        this.PostMessage({ ...message, target } as MessageFrom<T>);
+      }
+      return;
+    }
     const actor = PostalService.actors.get(actualTarget as ActorId);
 
     if (actor) {

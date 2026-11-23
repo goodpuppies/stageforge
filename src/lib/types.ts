@@ -23,12 +23,21 @@ type ActorMethod<F> = F extends (payload: infer P) => infer R
   : (payload: P) => Promise<AwaitedReturn<R>>
   : never;
 
-export type ActorRef<T extends Record<string, (payload: any) => any>> =
+export type ActorDefaultMethods = {
+  ADDCONTACT(contacts: ActorId | ActorId[]): Promise<true>;
+  REMOVECONTACT(contacts: ActorId | ActorId[]): Promise<true>;
+};
+
+export type ActorRef<T extends Record<string, (payload: any, ctx?: any) => any>> =
   & ActorId
   & ActorRefBase
+  & ActorDefaultMethods
   & {
     [K in keyof T as K extends `__${string}` ? never : K]: ActorMethod<T[K]>;
   };
+
+/** Alias matching stageforge 0.3.0's `ActorClient<T>`. */
+export type ActorClient<T extends Record<string, (payload: any, ctx?: any) => any>> = ActorRef<T>;
 
 export function resolveActorId(value: unknown): ActorId {
   if (typeof value === "object" && value !== null && ActorIdValue in value) {
@@ -120,7 +129,7 @@ export type ActorCreateOptions = {
 // BaseMessage interface
 export type BaseMessage<K extends MessageType> = {
   type: any | CallbackType<any>;
-  payload: unknown;
+  payload?: unknown;
 };
 
 // AddressedMessage interface
@@ -150,7 +159,7 @@ export type GenericMessage = {
     to: ActorId | ActorId[];
   };
   type: string;
-  payload: unknown;
+  payload?: unknown;
   transfer?: Transferable[];
 };
 
@@ -159,7 +168,7 @@ type AcFnRet = void | Promise<void> | unknown | Promise<unknown>;
 
 // GenericActorFunctions type
 export type GenericActorFunctions = {
-  readonly [key: string]: (payload: any) => AcFnRet;
+  readonly [key: string]: (payload: any, ctx?: any) => AcFnRet;
 };
 
 // Actor interface to represent an actor in the system
@@ -189,16 +198,16 @@ export interface PairAddress {
 // NonArrayAddress type
 export type NonArrayAddress = PairAddress | SystemCommand | WorkerToSystem;
 
-export type MessageFrom<T extends Record<string, (p: any) => any>> = {
+export type MessageFrom<T extends Record<string, (p: any, ctx?: any) => any>> = {
   [K in keyof T]: {
     type: K;
-    payload: Parameters<T[K]>[0];
+    payload?: Parameters<T[K]>[0];
     target: string | string[];
     transfer?: Transferable[];
   };
 }[keyof T];
 
 export type ReturnFrom<
-  T extends Record<string, (p: any) => any>,
+  T extends Record<string, (p: any, ctx?: any) => any>,
   M extends MessageFrom<T>,
 > = ReturnType<T[M["type"]]>;
