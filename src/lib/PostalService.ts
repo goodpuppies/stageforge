@@ -16,6 +16,15 @@ import {
 import { PostMessage, runFunctions } from "./shared.ts";
 import { popTransferForPost, resolveActorRefsForClone } from "./utils.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import {
+  handleTransportCancel,
+  handleTransportOffer,
+  handleTransportSignal,
+  localLocality,
+  setTransportEndpoint,
+  type TransportOffer,
+} from "./Transport.ts";
+import { StandardizeAddress } from "./utils.ts";
 import { SignalingClient, type TopicRecord } from "./SignalingClient.ts";
 import {
   type RemoteCarrierKind,
@@ -151,13 +160,41 @@ export class PostalService {
     }
   }
 
-  // Constructor that accepts a custom Worker implementation
-  constructor(customWorkerClass?: WorkerConstructor) {
+  // Constructor: accepts an optional custom Worker class and/or System proto-actor handlers
+  // (mirroring `new PostMan(state, functions)` for main-thread-only capabilities).
+  constructor(
+    customWorkerClassOrFunctions?: WorkerConstructor | GenericActorFunctions,
+    functions?: GenericActorFunctions,
+  ) {
     PostalService.mainInstance = this;
+    let customWorkerClass: WorkerConstructor | undefined;
+    let systemHandlers: GenericActorFunctions | undefined = functions;
+    if (typeof customWorkerClassOrFunctions === "function") {
+      customWorkerClass = customWorkerClassOrFunctions;
+    } else if (customWorkerClassOrFunctions && typeof customWorkerClassOrFunctions === "object") {
+      systemHandlers = customWorkerClassOrFunctions;
+    }
     if (customWorkerClass) {
       PostalService.WorkerClass = customWorkerClass;
       LogChannel.log("postalservice", "Using custom Worker implementation");
     }
+    if (systemHandlers) {
+      // Custom System handlers live alongside built-in runtime functions; built-ins stay intact.
+      this.functions = { ...systemHandlers, ...this.functions };
+    }
+    setTransportEndpoint({
+      id: () => System as unknown as ActorId,
+      post: <T>(target: ActorId, type: string, payload: unknown, transfer?: Transferable[]) =>
+        this.PostMessage(
+          { target, type, payload, ...(transfer?.length ? { transfer } : {}) } as never,
+          true,
+        ) as Promise<T>,
+      postNoReply: (target: ActorId, type: string, payload: unknown, transfer?: Transferable[]) =>
+        this.PostMessage(
+          { target, type, payload, ...(transfer?.length ? { transfer } : {}) } as never,
+          false,
+        ),
+    });
   }
 
   /** Register an explicitly selectable worker backend for actor creation. */
@@ -557,6 +594,15 @@ export class PostalService {
       connection.attach(record.actorId);
     }
     if (!PostalService.actors.has(record.actorId)) return;
+    // Record the remote peer's publishable endpoint on incoming connections too, so this actor
+    // can later be introduced to a third party via `ADDCONTACT`.
+    const learnedRoute = this.remoteCarrier &&
+      record.routes.find((r) => r.transport === this.remoteCarrier!.kind);
+    if (learnedRoute && learnedRoute.endpoint != null) {
+      if (connection && connection.endpoint == null) connection.endpoint = learnedRoute.endpoint;
+      const entry = PostalService.actors.get(record.actorId);
+      if (entry && entry.proxyEndpoint == null) entry.proxyEndpoint = learnedRoute.endpoint;
+    }
     this.addMember(topic, record.actorId);
     if (via || !connection) return;
     for (const member of locals) {
@@ -592,6 +638,25 @@ export class PostalService {
       void this.onTopicRecord(record, connection).catch((error) =>
         LogChannel.log("postalservice", "topic record failed:", error)
       ),
+    describeContact: (actorId) => {
+      if (this.isLocal(actorId)) return { actorId, sameConnection: true };
+      const actor = PostalService.actors.get(actorId);
+      if (actor?.proxyTransport && actor.proxyEndpoint != null) {
+        return {
+          actorId,
+          routes: [{ transport: actor.proxyTransport, endpoint: actor.proxyEndpoint }],
+        };
+      }
+      return null;
+    },
+    ensureRoute: async (actorId, routes) => {
+      if (this.isLocal(actorId) || PostalService.actors.has(actorId)) return;
+      const kind = this.remoteCarrier;
+      const route = kind && routes.find((r) => r.transport === kind.kind);
+      if (!route) return;
+      const connection = await this.connectTo(route.endpoint);
+      connection.attach(actorId);
+    },
   };
   //#endregion
 
@@ -663,6 +728,12 @@ export class PostalService {
       this.connectProxy(payload.actorId, payload.transport, payload.endpoint),
     DETACHPROXY: (payload: { actorId: ActorId }) =>
       this.detachProxy(payload.actorId),
+    // Local transports between actors and the non-shareable System proto-actor (main thread).
+    TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),
+    TRANSPORTSIGNAL: (payload: { id: string; data: unknown }) =>
+      handleTransportSignal(payload),
+    TRANSPORTCANCEL: (payload: { id: string; reason?: string }) =>
+      handleTransportCancel(payload),
   };
 
   setRootActor(
@@ -738,6 +809,7 @@ export class PostalService {
       type: "INIT",
       payload: {
         callbackKey: callbackKey.toString(),
+        processId: localLocality().process,
         originalPayload: null,
         actorId,
       },
@@ -1002,7 +1074,9 @@ export class PostalService {
         }
         return result;
       } else {
-        const cloneMessage = resolveActorRefsForClone(message);
+        const cloneMessage = resolveActorRefsForClone(
+          StandardizeAddress(message as never, this),
+        );
         const transfer = popTransferForPost(
           cloneMessage as Record<string, unknown>,
         );

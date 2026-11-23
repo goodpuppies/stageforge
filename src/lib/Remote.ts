@@ -42,6 +42,15 @@ export type RemoteCarrierKind = {
   connect(endpoint: unknown): Promise<Carrier>;
 };
 
+/** Route metadata attached by PostalService when an `ADDCONTACT` message crosses a remote link. */
+export type ContactRouteHint = {
+  actorId: ActorId;
+  /** True when the contact lives in the sending process (attach directly to this connection). */
+  sameConnection?: boolean;
+  /** Carrier routes when the contact lives on a third-party peer (dialed eagerly on receive). */
+  routes?: Array<{ transport: string; endpoint: unknown }>;
+};
+
 /** The parts of PostalService a connection uses. */
 export interface RemoteHost {
   isLocal(actorId: ActorId): boolean;
@@ -55,6 +64,13 @@ export interface RemoteHost {
   deliver(message: Message): Promise<void>;
   /** A topic record sent over this connection by the actor it describes. */
   topicRecord(record: TopicRecord, connection: RemoteConnection): void;
+  /** Describe how peers can reach `actorId` when sharing it via `ADDCONTACT`. */
+  describeContact(actorId: ActorId): ContactRouteHint | null;
+  /** Eagerly dial a third-party peer and attach `actorId` to its connection. */
+  ensureRoute(
+    actorId: ActorId,
+    routes: Array<{ transport: string; endpoint: unknown }>,
+  ): Promise<void>;
 }
 
 export const TOPIC_RECORD = "TOPICRECORD";
@@ -70,7 +86,7 @@ export class RemoteConnection {
     private readonly host: RemoteHost,
     private readonly carrier: Carrier,
     readonly kind: string,
-    readonly endpoint: unknown,
+    public endpoint: unknown,
   ) {
     this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
     carrier.onclose = (reason) => this.#ended(reason ?? "closed");
@@ -100,6 +116,10 @@ export class RemoteConnection {
     this.carrier.send(message);
   }
 
+  describeContact(actorId: ActorId): ContactRouteHint | null {
+    return this.host.describeContact(actorId);
+  }
+
   close(reason = "closed"): void {
     if (this.#isClosed) return;
     this.carrier.close(reason);
@@ -121,8 +141,38 @@ export class RemoteConnection {
       if (record?.actorId === from) this.host.topicRecord(record, this);
       return;
     }
+    const rawHints = (message as Message & { _contactRoutes?: ContactRouteHint[] })._contactRoutes;
+    if (
+      (message.type === "ADDCONTACT" || message.type.startsWith("ADDCONTACT:")) &&
+      Array.isArray(rawHints) && rawHints.length > 0
+    ) {
+      const clean = { ...message } as Message & { _contactRoutes?: unknown };
+      delete clean._contactRoutes;
+      void this.#deliverContact(clean, rawHints);
+      return;
+    }
     void this.host.deliver(message).catch((error) =>
       console.error("[stageforge] remote delivery failed:", error)
+    );
+  }
+
+  async #deliverContact(message: Message, hints: ContactRouteHint[]): Promise<void> {
+    const dials: Promise<void>[] = [];
+    for (const hint of hints) {
+      if (!hint || typeof hint.actorId !== "string") continue;
+      if (hint.sameConnection) {
+        this.attach(hint.actorId);
+      } else if (Array.isArray(hint.routes) && hint.routes.length > 0) {
+        dials.push(
+          this.host.ensureRoute(hint.actorId, hint.routes).catch((error) =>
+            console.error(`[stageforge] eager contact dial for ${hint.actorId} failed:`, error)
+          ),
+        );
+      }
+    }
+    if (dials.length > 0) await Promise.all(dials);
+    await this.host.deliver(message).catch((error) =>
+      console.error("[stageforge] remote contact delivery failed:", error)
     );
   }
 
@@ -149,6 +199,19 @@ class RemoteRoute extends EventTarget implements Worker {
     const message = raw as Message;
     // Only actor-to-actor messages cross: `System` means a hub, which is never remote.
     if (!message?.address || message.address.fm === System) return;
+    if (message.type === "ADDCONTACT" || message.type.startsWith("ADDCONTACT:")) {
+      const ids = Array.isArray(message.payload) ? message.payload : [message.payload];
+      const hints: ContactRouteHint[] = [];
+      for (const id of ids) {
+        if (typeof id !== "string") continue;
+        const hint = this.connection.describeContact(id as ActorId);
+        if (hint) hints.push(hint);
+      }
+      if (hints.length > 0) {
+        this.connection.send({ ...message, _contactRoutes: hints } as Message);
+        return;
+      }
+    }
     this.connection.send(message);
   }
   /** Detaching a route never closes the connection; other routes share it. */

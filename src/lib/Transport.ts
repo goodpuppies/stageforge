@@ -73,6 +73,13 @@ export function relation(a: Locality, b: Locality): Reach {
 }
 
 let cachedLocality: Locality | null = null;
+
+/** Override the process id (used by PostalService -> INIT so browser workers match System). */
+export function setLocalProcessId(processId: string): void {
+  const current = localLocality();
+  cachedLocality = { ...current, process: processId };
+}
+
 export function localLocality(): Locality {
   if (cachedLocality) return cachedLocality;
   const deno = (globalThis as { Deno?: typeof Deno }).Deno;
@@ -212,7 +219,7 @@ const signalChannels = new Map<string, SignalChannel>();
 
 function createSignalChannel(id: string, peer: ActorId): SignalChannel {
   const channel = new SignalChannel(id, peer, (data, transfer) => {
-    actorEndpoint.postNoReply(peer, "TRANSPORTSIGNAL", { id, data }, transfer);
+    transportEndpoint.postNoReply(peer, "TRANSPORTSIGNAL", { id, data }, transfer);
   });
   signalChannels.set(id, channel);
   return channel;
@@ -253,7 +260,7 @@ export class Transport {
     options: OpenOptions,
   ): Promise<Transport> {
     const peer = resolveActorId(peerRef);
-    const endpoint = actorEndpoint;
+    const endpoint = transportEndpoint;
     const preferred = options.kinds ?? transportKinds();
     const offered: KindOffer[] = [];
     for (const name of preferred) {
@@ -416,7 +423,7 @@ export type OpenOptions = {
 type AcceptHandler = (transport: Transport) => void | Promise<void>;
 const acceptors = new Map<string, AcceptHandler>();
 
-type TransportEndpoint = {
+export type TransportEndpoint = {
   id(): ActorId;
   post<T>(
     target: ActorId,
@@ -472,6 +479,16 @@ const actorEndpoint: TransportEndpoint = {
   },
 };
 
+let transportEndpoint: TransportEndpoint = actorEndpoint;
+
+/**
+ * Bind `Transport` to a custom endpoint (used by `PostalService` on the main thread so the
+ * `System` proto-actor can negotiate local transports with its own actors).
+ */
+export function setTransportEndpoint(endpoint: TransportEndpoint): void {
+  transportEndpoint = endpoint;
+}
+
 /** Responder side of `TRANSPORTOFFER`. */
 export function handleTransportOffer(
   offer: TransportOffer,
@@ -511,7 +528,7 @@ export function handleTransportOffer(
         const wasAborted = signal.abort.aborted;
         releaseSignalChannel(offer.id, reason);
         if (!wasAborted) {
-          actorEndpoint.postNoReply(offer.from, "TRANSPORTCANCEL", { id: offer.id, reason });
+          transportEndpoint.postNoReply(offer.from, "TRANSPORTCANCEL", { id: offer.id, reason });
         }
       },
     );

@@ -13,6 +13,7 @@ import {
   handleTransportOffer,
   handleTransportSignal,
   listTransports,
+  setLocalProcessId,
   type TransportOffer,
 } from "./Transport.ts";
 
@@ -99,8 +100,15 @@ export const functions = {
       callbackKey: string;
       originalPayload: string | null;
       actorId?: ActorId;
+      processId?: string;
     } | null,
   ) => {
+    if (
+      typeof Deno === "undefined" && typeof payload?.processId === "string" &&
+      payload.processId
+    ) {
+      setLocalProcessId(payload.processId);
+    }
     const InternalPostMan = internalPostMan();
     const rawId = payload?.actorId ??
       `${InternalPostMan.state?.name}@${randomUUID()}`;
@@ -219,26 +227,34 @@ export const functions = {
   TRANSPORTCANCEL: (payload: { id: string; reason?: string }) =>
     handleTransportCancel(payload),
   TRANSPORTS: (_payload: null) => listTransports(),
-  ADDCONTACT: (payload: ActorId) => {
+  ADDCONTACT: (payload: ActorId | ActorId[]) => {
     const InternalPostMan = internalPostMan();
-    InternalPostMan.state.addressBook.add(payload);
+    const ids = Array.isArray(payload) ? payload : [payload];
+    for (const id of ids) {
+      if (typeof id === "string" && id) InternalPostMan.state.addressBook.add(id);
+    }
     LogChannel.log(
       "postmanNetwork",
-      "topic contact intro, added to addressbook",
+      "contact added to addressbook",
       InternalPostMan.state.addressBook,
       "inside",
       InternalPostMan.state.id,
     );
+    return true;
   },
-  REMOVECONTACT: (payload: ActorId) => {
+  REMOVECONTACT: (payload: ActorId | ActorId[]) => {
     const InternalPostMan = internalPostMan();
-    InternalPostMan.state.addressBook.delete(payload);
+    const ids = Array.isArray(payload) ? payload : [payload];
+    for (const id of ids) {
+      if (typeof id === "string" && id) InternalPostMan.state.addressBook.delete(id);
+    }
     LogChannel.log(
       "postmanNetwork",
-      "contact DEL, removed to addressbook",
+      "contact DEL, removed from addressbook",
       InternalPostMan.state.addressBook,
       "inside",
       InternalPostMan.state.id,
     );
+    return true;
   },
 } as const;

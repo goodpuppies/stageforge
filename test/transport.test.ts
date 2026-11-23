@@ -3,10 +3,13 @@ import { IPCWorker } from "../src/lib/IPCWorker.ts";
 import type { ActorId } from "../src/lib/types.ts";
 import {
   type EstablishContext,
+  messages as transportMessages,
   relation,
+  Transport,
   type TransportSignal,
   webSocketTransport,
 } from "../src/lib/Transport.ts";
+import { System } from "../src/lib/types.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -291,6 +294,66 @@ Deno.test("a websocket keeps messages sent before the handler is set", async () 
     const first = await call<string>(postal, a, "RAWLATE", { peer: b });
     assert(first === "hello first", first);
   });
+});
+
+Deno.test("System proto-actor accepts custom handlers and negotiates messageport transports", async () => {
+  PostalService.actors.clear();
+  const postal = new PostalService({
+    PING_SYSTEM: (payload: { value: string }) => `pong:${payload.value}`,
+  });
+  const unsub = Transport.accept("echo", (transport) => {
+    const m = transportMessages(transport);
+    m.onmessage = (data) => m.send(data);
+  });
+  const peer = await timeout(
+    postal.add("./actors/transportPeer.ts", import.meta.url),
+    20_000,
+  );
+  try {
+    // Worker -> System: messageport transport negotiated cleanly.
+    const fromWorker = await call<RoundTrip>(postal, peer, "ROUNDTRIP", {
+      peer: System,
+      messages: [{ from: "worker" }, { bytes: [9, 8, 7] }],
+    });
+    assert(
+      fromWorker.kind === "messageport",
+      `expected messageport, got ${fromWorker.kind}`,
+    );
+    assert(
+      JSON.stringify(fromWorker.echoes) ===
+        JSON.stringify([{ from: "worker" }, { bytes: [9, 8, 7] }]),
+      JSON.stringify(fromWorker.echoes),
+    );
+
+    // System -> Worker: messageport transport negotiated cleanly in reverse.
+    const toWorker = await timeout(
+      Transport.open(peer, { purpose: "echo" }),
+    );
+    assert(
+      toWorker.kind === "messageport",
+      `expected messageport, got ${toWorker.kind}`,
+    );
+    const m = transportMessages(toWorker);
+    const echoed = await timeout(
+      new Promise<unknown>((resolve) => {
+        m.onmessage = (data) => resolve(data);
+        m.send({ from: "system" });
+      }),
+    );
+    assert(
+      JSON.stringify(echoed) === JSON.stringify({ from: "system" }),
+      JSON.stringify(echoed),
+    );
+    m.close("done");
+  } finally {
+    unsub();
+    await timeout(
+      postal.PostMessage({ target: peer, type: "SHUTDOWN", payload: null }, true),
+      5_000,
+    ).catch(() => {});
+    PostalService.actors.get(peer)?.worker.terminate();
+    PostalService.actors.clear();
+  }
 });
 
 Deno.test("locality relation", () => {
