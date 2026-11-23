@@ -36,3 +36,10 @@ The topic server is a dumb public relay (replaceable by a DHT):
 ## 5. Generalized, modular transports
 
 `Transport.ts` only owns **selection** (`TRANSPORTOFFER` by locality + reach) and a **scoped bidirectional signaling channel** (`TRANSPORTSIGNAL` with optional `transfer`, alive until `transport.closed`). Individual transport kinds (`messageport`, `websocket`, `webtransport`, `webrtc-video`, etc.) live in modular plugins implementing `establish(ctx)` so new transports never require changing StageForge's core.
+
+## 6. Actor messaging is the control plane; transports are the data plane
+
+Regular StageForge actor messages (`PostMessage` over workers, remote carriers, or native stdio/unix proxies) are for **control, coordination, discovery, lifecycle, and signaling** — never for high-rate video, audio, or bulk binary streams.
+
+- Whenever throughput, low latency, or zero-copy transfer matters (GPU DMA-BUFs, `ImageBitmap`, H.264/Opus RTP, high-rate input), actors negotiate a dedicated **`Transport`** (e.g. `messageport`, `webrtc-video`, `webtransport`, DMA-BUF `SOCK_SEQPACKET`).
+- Native subprocess actors (Rust/Zig) speak the StageForge `protocol: 1` NDJSON control plane over cross-platform `stdio` (`NativeStdioProxy` + `stageforge-actor` crate on Windows & Unix) or Unix sockets (`NativeUnixProxy` for external daemons like `petplay_ovrdriver`), and open dedicated data transports when pixels or audio need to move fast.

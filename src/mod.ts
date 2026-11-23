@@ -6,3 +6,4 @@ export * from "./lib/WebSocketWorker.ts";
 export * from "./lib/IPCWorker.ts";
 export * from "./lib/Transport.ts";
 export * from "./lib/Remote.ts";
+export * from "./lib/NativeStdioProxy.ts";

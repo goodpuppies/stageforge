@@ -1,0 +1,10 @@
+[package]
+name = "stageforge-actor"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform StageForge native subprocess actor runtime (protocol v1 NDJSON over stdio)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
