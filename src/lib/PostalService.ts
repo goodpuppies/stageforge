@@ -27,6 +27,10 @@ import {
 import { StandardizeAddress } from "./utils.ts";
 import { SignalingClient, type TopicRecord } from "./SignalingClient.ts";
 import {
+  attachNativeSubprocess,
+  type NativeSubprocessOptions,
+} from "./NativeStdioProxy.ts";
+import {
   type RemoteCarrierKind,
   RemoteConnection,
   type RemoteHost,
@@ -677,6 +681,10 @@ export class PostalService {
         "sending back to creator",
       );
       return id;
+    },
+    CREATE_NATIVE: async (payload: NativeSubprocessOptions) => {
+      const { actorId } = await attachNativeSubprocess(this, payload);
+      return actorId;
     },
     INSPECT: (_payload: null): ActorInspectInfo[] =>
       inspectActors(PostalService.actors),
