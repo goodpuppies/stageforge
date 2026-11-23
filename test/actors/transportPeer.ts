@@ -1,5 +1,7 @@
 import {
   actorState,
+  closedSignal,
+  type EstablishContext,
   messages,
   PostMan,
   registerTransportKind,
@@ -25,6 +27,42 @@ new PostMan(
   {
     __INIT__: () => {
       registerTransportKind(webSocketTransport());
+      registerTransportKind({
+        kind: "multisig",
+        preferListener: "responder",
+        listenReach: () => "network",
+        connectReach: () => "network",
+        async establish(ctx: EstablishContext) {
+          const { closed, end } = closedSignal();
+          const handshake: string[] = [];
+          const trickle: string[] = [];
+          if (ctx.role === "initiator") {
+            ctx.signal.send("offer");
+            handshake.push("offer");
+            handshake.push(String(await ctx.signal.recv()));
+            ctx.signal.send("ack");
+            handshake.push("ack");
+          } else {
+            handshake.push(String(await ctx.signal.recv()));
+            ctx.signal.send("answer");
+            handshake.push("answer");
+            handshake.push(String(await ctx.signal.recv()));
+          }
+          ctx.signal.onmessage = (data) => trickle.push(String(data));
+          return {
+            connection: { handshake, trickle, signal: ctx.signal },
+            closed,
+            close: (reason) => end(reason),
+          };
+        },
+      });
+      Transport.accept("multisig-test", (transport) => {
+        const conn = transport.connection as {
+          signal: { send(v: unknown): void };
+        };
+        conn.signal.send("cand-1");
+        conn.signal.send("cand-2");
+      });
       // Echo every message back on the transport it came from.
       // Speaks first, the moment the socket opens.
       Transport.accept("raw-hello", (transport) => {
@@ -136,6 +174,21 @@ new PostMan(
         isSocket: socket instanceof WebSocket,
         echoed,
       };
+    },
+    MULTISIGNAL: async (payload: { peer: string }) => {
+      const transport = await Transport.open(payload.peer, {
+        purpose: "multisig-test",
+        kinds: ["multisig"],
+      });
+      const conn = transport.connection as {
+        handshake: string[];
+        trickle: string[];
+      };
+      for (let i = 0; i < 50 && conn.trickle.length < 2; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      transport.close("done");
+      return { handshake: conn.handshake, trickle: conn.trickle };
     },
     /** Ask `peer` for its sequence, through whatever route this actor has to it. */
     ASKSEQS: (payload: { peer: string }) =>

@@ -3,16 +3,16 @@
  * worker without passing through the PostalService hub, and can transfer ArrayBuffers and ports.
  * The connection is the `MessagePort` itself.
  *
- * The initiator listens: it creates the channel and transfers one port inside `TRANSPORTCONNECT`
- * (a reply cannot transfer). A raw MessagePort gives no signal when the other end closes or its
- * worker dies; the message layer (`messages(transport)`) sends a close frame on a graceful close.
+ * The listener creates the channel and transfers one port over `ctx.signal`. A raw MessagePort
+ * gives no signal when the other end closes or its worker dies; the message layer
+ * (`messages(transport)`) sends a close frame on a graceful close.
  */
 import {
   closedSignal,
-  FrameSink,
+  type EstablishContext,
   type FrameLink,
+  FrameSink,
   type KindConnection,
-  type ListenResult,
   type TransportFrame,
   type TransportKind,
 } from "./shared.ts";
@@ -56,21 +56,18 @@ export function messagePortTransport(): TransportKind {
     preferListener: "initiator",
     listenReach: available,
     connectReach: available,
-    listen(): Promise<ListenResult> {
-      const { port1, port2 } = new MessageChannel();
-      return Promise.resolve({
-        descriptor: { port: port2 },
-        transfer: [port2],
-        connection: Promise.resolve(portConnection(port1)),
-        cancel: () => port1.close(),
-      });
-    },
-    connect(descriptor: unknown): Promise<KindConnection> {
-      const port = (descriptor as { port?: unknown } | null)?.port;
-      if (!isMessagePort(port)) {
-        return Promise.reject(new Error("messageport descriptor carries no MessagePort"));
+    async establish(ctx: EstablishContext): Promise<KindConnection> {
+      if (ctx.side === "listener") {
+        const { port1, port2 } = new MessageChannel();
+        ctx.signal.send({ port: port2 }, [port2]);
+        return portConnection(port1);
       }
-      return Promise.resolve(portConnection(port));
+      const message = await ctx.signal.recv();
+      const port = (message as { port?: unknown } | null)?.port;
+      if (!isMessagePort(port)) {
+        throw new Error("messageport signal carries no MessagePort");
+      }
+      return portConnection(port);
     },
   };
 }

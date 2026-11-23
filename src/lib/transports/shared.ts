@@ -53,13 +53,30 @@ export interface KindConnection<C = unknown> {
 
 export type TransportParams = Readonly<Record<string, unknown>>;
 
-export type ListenResult = {
-  /** Serializable description the other side connects with. */
-  descriptor: unknown;
-  /** Objects inside `descriptor` that must be transferred rather than cloned. */
-  transfer?: Transferable[];
-  connection: Promise<KindConnection>;
-  cancel(): void;
+/**
+ * Bidirectional, ordered signaling channel scoped to one transport negotiation and its lifetime.
+ * Travels over the existing actor route (`TRANSPORTSIGNAL`). Messages that arrive before `recv()`
+ * or `onmessage` are buffered; the channel stays open until the transport closes or aborts.
+ */
+export interface TransportSignal {
+  /** Send a signaling payload (SDP, ICE candidate, URL+token, transferred MessagePort) to peer. */
+  send(data: unknown, transfer?: Transferable[]): void;
+  /** Pull the next signaling payload from peer. Rejects if aborted. */
+  recv(): Promise<unknown>;
+  /** Push-based receiver for async/ongoing signaling (trickle ICE, renegotiation). */
+  onmessage: ((data: unknown) => void) | null;
+  /** Aborted when the peer cancels/fails or this actor shuts down. */
+  readonly abort: AbortSignal;
+}
+
+/** Everything a kind receives to establish one end of a negotiated transport. */
+export type EstablishContext = {
+  readonly id: string;
+  readonly role: "initiator" | "responder";
+  readonly side: "listener" | "connector";
+  readonly purpose: string;
+  readonly params: TransportParams;
+  readonly signal: TransportSignal;
 };
 
 export interface TransportKind {
@@ -69,12 +86,12 @@ export interface TransportKind {
   /** Widest relation this side can connect across, or null if it cannot connect. */
   connectReach(): Reach | null;
   /**
-   * Which side listens when both could. "initiator" for kinds whose descriptor must be
-   * transferred (a reply cannot transfer), "responder" otherwise.
+   * Which side listens when both could. "initiator" for kinds where the initiator naturally
+   * starts first (e.g. MessageChannel), "responder" for server-style listeners.
    */
   readonly preferListener: "initiator" | "responder";
-  listen(params: TransportParams): Promise<ListenResult>;
-  connect(descriptor: unknown, params: TransportParams): Promise<KindConnection>;
+  /** Establish one end of the connection using the scoped signaling channel. */
+  establish(ctx: EstablishContext): Promise<KindConnection>;
 }
 
 /** A promise with its resolver, for a kind's `closed`. */

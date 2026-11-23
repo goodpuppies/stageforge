@@ -6,11 +6,12 @@ import {
   type TopicName,
 } from "./types.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { randomUUID } from "./utils.ts";
 import {
   closeAllTransports,
   handleTransportCancel,
-  handleTransportConnect,
   handleTransportOffer,
+  handleTransportSignal,
   listTransports,
   type TransportOffer,
 } from "./Transport.ts";
@@ -102,7 +103,7 @@ export const functions = {
   ) => {
     const InternalPostMan = internalPostMan();
     const rawId = payload?.actorId ??
-      `${InternalPostMan.state?.name}@${crypto.randomUUID()}`;
+      `${InternalPostMan.state?.name}@${randomUUID()}`;
     InternalPostMan.state.id = createActorId(rawId);
     const callbackKey = payload?.callbackKey || "";
     InternalPostMan.PostMessage({
@@ -211,11 +212,12 @@ export const functions = {
     closeAllTransports();
     globalThis.close();
   },
-  // Negotiated transports (see Transport.ts): the responder side of Transport.open.
+  // Negotiated transports (see Transport.ts): selection + scoped bidirectional signaling.
   TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),
-  TRANSPORTCONNECT: (payload: { id: string; descriptor: unknown }) =>
-    handleTransportConnect(payload),
-  TRANSPORTCANCEL: (payload: { id: string }) => handleTransportCancel(payload),
+  TRANSPORTSIGNAL: (payload: { id: string; data: unknown }) =>
+    handleTransportSignal(payload),
+  TRANSPORTCANCEL: (payload: { id: string; reason?: string }) =>
+    handleTransportCancel(payload),
   TRANSPORTS: (_payload: null) => listTransports(),
   ADDCONTACT: (payload: ActorId) => {
     const InternalPostMan = internalPostMan();

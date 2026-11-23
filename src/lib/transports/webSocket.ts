@@ -3,23 +3,24 @@
  *
  * Only a Deno actor can listen. It serves one lazily started server per worker; each listen
  * issues a single-use token, which the connecting side must send as its first frame. The
- * descriptor `{url, token}` travels only over the existing actor route, so the socket inherits
- * that route's peer identity instead of trusting whoever reaches the URL.
+ * descriptor `{url, token}` travels only over `ctx.signal` (the existing actor route), so the
+ * socket inherits that route's peer identity instead of trusting whoever reaches the URL.
  *
  * The connection is the `WebSocket`, open and past the handshake, with `binaryType`
- * "arraybuffer". Messages that arrive before `onmessage` is set are kept and replayed to it. Use it directly, or run the message layer over it (`messages(transport)`):
- * binary data (an ArrayBuffer or typed array as the whole message) then goes as a binary frame
- * and arrives as an ArrayBuffer; everything else goes as JSON text (BigInts and bytes kept).
+ * "arraybuffer". Messages that arrive before `onmessage` is set are kept and replayed to it. Use it
+ * directly, or run the message layer over it (`messages(transport)`): binary data (an ArrayBuffer
+ * or typed array as the whole message) then goes as a binary frame and arrives as an ArrayBuffer;
+ * everything else goes as JSON text (BigInts and bytes kept).
  *
  * Not registered by default: an actor that should listen or connect this way registers it,
  * `registerTransportKind(webSocketTransport({ hostname, publicUrl }))`.
  */
 import {
   closedSignal,
-  FrameSink,
+  type EstablishContext,
   type FrameLink,
+  FrameSink,
   type KindConnection,
-  type ListenResult,
   type Reach,
   type TransportFrame,
   type TransportKind,
@@ -196,46 +197,67 @@ export function webSocketTransport(
         ? (options.reach ?? (isLoopback(hostname) ? "host" : "network"))
         : null,
     connectReach: () => typeof WebSocket === "undefined" ? null : "network",
-    async listen(): Promise<ListenResult> {
-      const address = await ensureServer();
-      const token = crypto.randomUUID() + crypto.randomUUID();
-      let entry!: Waiting;
-      const connection = new Promise<KindConnection>((resolve, reject) => {
-        entry = { resolve, reject };
-      });
-      waiting.set(token, entry);
-      // A cancelled listen rejects nobody is awaiting; keep that from surfacing as unhandled.
-      connection.catch(() => {});
-      return {
-        descriptor: { url: address, token },
-        connection,
-        cancel: () => {
+    async establish(ctx: EstablishContext): Promise<KindConnection> {
+      if (ctx.side === "listener") {
+        const address = await ensureServer();
+        const token = crypto.randomUUID() + crypto.randomUUID();
+        let entry!: Waiting;
+        const connection = new Promise<KindConnection>((resolve, reject) => {
+          entry = { resolve, reject };
+        });
+        waiting.set(token, entry);
+        const onAbort = () => {
           if (waiting.delete(token)) {
             entry.reject(new Error("listen cancelled"));
           }
-        },
-      };
-    },
-    connect(descriptor: unknown): Promise<KindConnection> {
+        };
+        if (ctx.signal.abort.aborted) {
+          onAbort();
+          return await connection;
+        }
+        ctx.signal.abort.addEventListener("abort", onAbort, { once: true });
+        try {
+          ctx.signal.send({ url: address, token });
+          return await connection;
+        } finally {
+          ctx.signal.abort.removeEventListener("abort", onAbort);
+        }
+      }
+
+      const descriptor = await ctx.signal.recv();
       const { url: target, token } = (descriptor ?? {}) as {
         url?: unknown;
         token?: unknown;
       };
       if (typeof target !== "string" || typeof token !== "string") {
-        return Promise.reject(
-          new Error("websocket descriptor needs url and token"),
-        );
+        throw new Error("websocket descriptor needs url and token");
       }
-      return new Promise((resolve, reject) => {
+      return await new Promise<KindConnection>((resolve, reject) => {
         const socket = new WebSocket(target);
+        const onAbort = () => {
+          try {
+            socket.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error("connect cancelled"));
+        };
+        if (ctx.signal.abort.aborted) return onAbort();
+        ctx.signal.abort.addEventListener("abort", onAbort, { once: true });
+        const finish = (fn: () => void) => {
+          ctx.signal.abort.removeEventListener("abort", onAbort);
+          fn();
+        };
         socket.onopen = () => socket.send(JSON.stringify({ token }));
         socket.onerror = () =>
-          reject(new Error(`websocket transport could not reach ${target}`));
+          finish(() => reject(new Error(`websocket transport could not reach ${target}`)));
         socket.onclose = (event) =>
-          reject(
-            new Error(
-              `websocket transport refused: ${event.reason || event.code}`,
-            ),
+          finish(() =>
+            reject(
+              new Error(
+                `websocket transport refused: ${event.reason || event.code}`,
+              ),
+            )
           );
         socket.onmessage = (event) => {
           try {
@@ -247,7 +269,7 @@ export function webSocketTransport(
             return;
           }
           socket.onclose = null;
-          resolve(socketConnection(socket));
+          finish(() => resolve(socketConnection(socket)));
         };
       });
     },

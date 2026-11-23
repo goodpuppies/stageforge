@@ -1,7 +1,12 @@
 import { PostalService } from "../src/lib/PostalService.ts";
 import { IPCWorker } from "../src/lib/IPCWorker.ts";
 import type { ActorId } from "../src/lib/types.ts";
-import { relation, webSocketTransport } from "../src/lib/Transport.ts";
+import {
+  type EstablishContext,
+  relation,
+  type TransportSignal,
+  webSocketTransport,
+} from "../src/lib/Transport.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -170,13 +175,69 @@ Deno.test("an offer for a purpose nobody accepts fails at the initiator", async 
 
 Deno.test("websocket tokens are single use", async () => {
   const kind = webSocketTransport();
+  let capturedDescriptor: unknown;
+  const makePair = (): [TransportSignal, TransportSignal] => {
+    const mk = () => {
+      const q: unknown[] = [];
+      const w: Array<(v: unknown) => void> = [];
+      let peer!: { push(v: unknown): void };
+      const controller = new AbortController();
+      const sig: TransportSignal & { push(v: unknown): void } = {
+        onmessage: null,
+        abort: controller.signal,
+        send(v) {
+          peer.push(v);
+        },
+        recv() {
+          if (q.length) return Promise.resolve(q.shift()!);
+          return new Promise((r) => w.push(r));
+        },
+        push(v) {
+          if (w.length) w.shift()!(v);
+          else if (sig.onmessage) sig.onmessage(v);
+          else q.push(v);
+        },
+      };
+      return { sig, setPeer: (p: { push(v: unknown): void }) => (peer = p) };
+    };
+    const a = mk();
+    const b = mk();
+    a.setPeer(b.sig);
+    b.setPeer(a.sig);
+    return [a.sig, b.sig];
+  };
   try {
-    const listening = await kind.listen({});
-    const first = await kind.connect(listening.descriptor, {});
-    const accepted = await listening.connection;
+    const [listenSig, connectSig] = makePair();
+    const origSend = listenSig.send.bind(listenSig);
+    listenSig.send = (data) => {
+      capturedDescriptor = data;
+      origSend(data);
+    };
+    const ctx = (side: "listener" | "connector", signal: TransportSignal): EstablishContext => ({
+      id: "t1",
+      role: side === "listener" ? "responder" : "initiator",
+      side,
+      purpose: "test",
+      params: {},
+      signal,
+    });
+    const [accepted, first] = await Promise.all([
+      kind.establish(ctx("listener", listenSig)),
+      kind.establish(ctx("connector", connectSig)),
+    ]);
+    // Replaying the same descriptor to a second connector must be refused.
+    const [, replaySig] = makePair();
+    const replayController = new AbortController();
+    const replayConn: TransportSignal = {
+      onmessage: null,
+      abort: replayController.signal,
+      send() {},
+      recv: () => Promise.resolve(capturedDescriptor),
+    };
+    void replaySig;
     let refused: unknown;
     try {
-      await kind.connect(listening.descriptor, {});
+      await kind.establish(ctx("connector", replayConn));
     } catch (error) {
       refused = error;
     }
@@ -190,6 +251,25 @@ Deno.test("websocket tokens are single use", async () => {
   } finally {
     await kind.shutdown();
   }
+});
+
+Deno.test("multi-round-trip and ongoing signaling work over establish(ctx)", async () => {
+  await withPeers([undefined, undefined], async (postal, a, b) => {
+    const result = await call<{ handshake: string[]; trickle: string[] }>(
+      postal,
+      a,
+      "MULTISIGNAL",
+      { peer: b },
+    );
+    assert(
+      JSON.stringify(result.handshake) === JSON.stringify(["offer", "answer", "ack"]),
+      `handshake: ${JSON.stringify(result.handshake)}`,
+    );
+    assert(
+      JSON.stringify(result.trickle) === JSON.stringify(["cand-1", "cand-2"]),
+      `trickle: ${JSON.stringify(result.trickle)}`,
+    );
+  });
 });
 
 Deno.test("a raw websocket transport is the WebSocket itself", async () => {

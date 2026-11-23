@@ -5,7 +5,11 @@ import {
   type WebTransportCertificate,
   webTransportTransport,
 } from "../src/lib/Transport.ts";
-import type { TransportFrame } from "../src/lib/transports/shared.ts";
+import {
+  type EstablishContext,
+  type TransportFrame,
+  type TransportSignal,
+} from "../src/lib/transports/shared.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -63,10 +67,56 @@ const certificate = await testCertificate();
 
 Deno.test("webtransport: tokens are single use, frames cross, the session is the connection", async () => {
   const kind = webTransportTransport({ certificate });
+  let capturedDescriptor: unknown;
+  const makePair = (): [TransportSignal, TransportSignal] => {
+    const mk = () => {
+      const q: unknown[] = [];
+      const w: Array<(v: unknown) => void> = [];
+      let peer!: { push(v: unknown): void };
+      const controller = new AbortController();
+      const sig: TransportSignal & { push(v: unknown): void } = {
+        onmessage: null,
+        abort: controller.signal,
+        send(v) {
+          peer.push(v);
+        },
+        recv() {
+          if (q.length) return Promise.resolve(q.shift()!);
+          return new Promise((r) => w.push(r));
+        },
+        push(v) {
+          if (w.length) w.shift()!(v);
+          else if (sig.onmessage) sig.onmessage(v);
+          else q.push(v);
+        },
+      };
+      return { sig, setPeer: (p: { push(v: unknown): void }) => (peer = p) };
+    };
+    const a = mk();
+    const b = mk();
+    a.setPeer(b.sig);
+    b.setPeer(a.sig);
+    return [a.sig, b.sig];
+  };
+  const ctx = (side: "listener" | "connector", signal: TransportSignal): EstablishContext => ({
+    id: "wt1",
+    role: side === "listener" ? "responder" : "initiator",
+    side,
+    purpose: "test",
+    params: {},
+    signal,
+  });
   try {
-    const listening = await kind.listen({});
-    const first = await timeout(kind.connect(listening.descriptor, {}));
-    const accepted = await timeout(listening.connection);
+    const [listenSig, connectSig] = makePair();
+    const origSend = listenSig.send.bind(listenSig);
+    listenSig.send = (data) => {
+      capturedDescriptor = data;
+      origSend(data);
+    };
+    const [accepted, first] = await timeout(Promise.all([
+      kind.establish(ctx("listener", listenSig)),
+      kind.establish(ctx("connector", connectSig)),
+    ]));
     assert(
       first.connection instanceof WebTransport,
       "the connection is the WebTransport session",
@@ -97,8 +147,14 @@ Deno.test("webtransport: tokens are single use, frames cross, the session is the
     assert(long.d === "x".repeat(200_000), "a frame across many stream chunks");
 
     // A used token is refused at once: the connect fails or the session closes, never stays open.
+    const replaySig: TransportSignal = {
+      onmessage: null,
+      abort: new AbortController().signal,
+      send() {},
+      recv: () => Promise.resolve(capturedDescriptor),
+    };
     const outcome = await Promise.race([
-      kind.connect(listening.descriptor, {}).then((second) =>
+      kind.establish(ctx("connector", replaySig)).then((second) =>
         second.closed.then(() => "closed")
       )
         .catch(() => "refused"),

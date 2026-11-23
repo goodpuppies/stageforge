@@ -16,6 +16,19 @@ export function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(() => resolve(), ms));
 }
 
+/**
+ * RFC 4122 v4 UUID. Uses `crypto.randomUUID()` when available (SecureContext / Deno) and falls
+ * back to `crypto.getRandomValues()` on plain HTTP browser origins where `randomUUID` is absent.
+ */
+export function randomUUID(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function StandardizeAddress(message: TargetMessage | Message, ctx: any): AddressedMessage<MessageType> {
   let from
   if (ctx.state) { from = ctx.state.id }

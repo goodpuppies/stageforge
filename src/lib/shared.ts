@@ -3,6 +3,7 @@ import type { GenericActorFunctions, Message, TargetMessage } from "./types.ts";
 import {
   popTransferForPost,
   processBigInts,
+  randomUUID,
   resolveActorRefsForClone,
   StandardizeAddress,
 } from "./utils.ts";
@@ -184,7 +185,7 @@ export async function PostMessage(
 
   if (cb) {
     // Generate a UUID for this callback
-    const callbackId = crypto.randomUUID();
+    const callbackId = randomUUID();
 
     // Create a new signal for this callback
     const messageCallback = new Signal<unknown>();

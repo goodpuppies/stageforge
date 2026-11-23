@@ -1,7 +1,7 @@
 /**
  * `webtransport`: a WebTransport session between actors, usable from a browser on an https page
  * without a CA-signed certificate. The listener's self-signed certificate is pinned by its hash,
- * which travels in the descriptor over the existing actor route.
+ * which travels over `ctx.signal` (the existing actor route).
  *
  * Only Deno can listen (`Deno.QuicEndpoint`, needs `--unstable-net`); it needs a certificate the
  * browser accepts for pinning: ECDSA P-256, valid for at most 14 days. Each listen issues a
@@ -18,10 +18,10 @@
  */
 import {
   closedSignal,
+  type EstablishContext,
   type FrameLink,
   FrameSink,
   type KindConnection,
-  type ListenResult,
   type Reach,
   type TransportFrame,
   type TransportKind,
@@ -272,40 +272,48 @@ export function webTransportTransport(
         ? (options.reach ?? (isLoopback(hostname) ? "host" : "network"))
         : null,
     connectReach: () => typeof WebTransport === "undefined" ? null : "network",
-    async listen(): Promise<ListenResult> {
-      if (!canListen) throw new Error("webtransport cannot listen here");
-      hash ??= certificateHash(options.certificate!.cert).then(toBase64);
-      const pinned = await hash;
-      const url = ensureServer();
-      const token = crypto.randomUUID() + crypto.randomUUID();
-      let entry!: Waiting;
-      const connection = new Promise<KindConnection>((resolve, reject) => {
-        entry = { resolve, reject };
-      });
-      connection.catch(() => {});
-      waiting.set(token, entry);
-      return {
-        descriptor: { url: url + token, hash: pinned },
-        connection,
-        cancel: () => {
+    async establish(ctx: EstablishContext): Promise<KindConnection> {
+      if (ctx.side === "listener") {
+        if (!canListen) throw new Error("webtransport cannot listen here");
+        hash ??= certificateHash(options.certificate!.cert).then(toBase64);
+        const pinned = await hash;
+        const url = ensureServer();
+        const token = crypto.randomUUID() + crypto.randomUUID();
+        let entry!: Waiting;
+        const connection = new Promise<KindConnection>((resolve, reject) => {
+          entry = { resolve, reject };
+        });
+        waiting.set(token, entry);
+        const onAbort = () => {
           if (waiting.delete(token)) {
             entry.reject(new Error("listen cancelled"));
           }
-        },
-      };
-    },
-    async connect(descriptor: unknown): Promise<KindConnection> {
-      const { url, hash } = (descriptor ?? {}) as {
+        };
+        if (ctx.signal.abort.aborted) {
+          onAbort();
+          return await connection;
+        }
+        ctx.signal.abort.addEventListener("abort", onAbort, { once: true });
+        try {
+          ctx.signal.send({ url: url + token, hash: pinned });
+          return await connection;
+        } finally {
+          ctx.signal.abort.removeEventListener("abort", onAbort);
+        }
+      }
+
+      const descriptor = await ctx.signal.recv();
+      const { url, hash: pinned } = (descriptor ?? {}) as {
         url?: unknown;
         hash?: unknown;
       };
-      if (typeof url !== "string" || typeof hash !== "string") {
+      if (typeof url !== "string" || typeof pinned !== "string") {
         throw new Error("webtransport descriptor needs url and hash");
       }
       const session = new WebTransport(url, {
         serverCertificateHashes: [{
           algorithm: "sha-256",
-          value: fromBase64(hash),
+          value: fromBase64(pinned),
         }],
       });
       try {
