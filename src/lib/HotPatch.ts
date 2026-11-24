@@ -193,30 +193,36 @@ export async function applyPatches(
     }
     if (loaded === 0) return { status: "absent" };
     if (work.length === 0) return { status: "unchanged" };
-    for (const item of work) {
-      const result = await post("Debugger.setScriptSource", {
-        scriptId: item.scriptId,
-        scriptSource: item.source,
-        dryRun: true,
-      });
-      const failed = refusal(result);
-      if (failed) {
-        return {
-          status: failed.status,
-          detail: `${fileName(item.url)}: ${failed.detail}`,
-        };
+    // Every setScriptSource that changes code, dry runs included, walks the whole heap: about
+    // 2 s per call on a 200 MB heap, with the isolate frozen. A refused call applies nothing, so
+    // only several modules need a dry run first, to apply all or none.
+    if (work.length > 1) {
+      for (const item of work) {
+        const result = await post("Debugger.setScriptSource", {
+          scriptId: item.scriptId,
+          scriptSource: item.source,
+          dryRun: true,
+        });
+        const failed = refusal(result);
+        if (failed) {
+          return {
+            status: failed.status,
+            detail: `${fileName(item.url)}: ${failed.detail}`,
+          };
+        }
       }
     }
-    for (const item of work) {
+    for (const [index, item] of work.entries()) {
       const result = await post("Debugger.setScriptSource", {
         scriptId: item.scriptId,
         scriptSource: item.source,
       });
       const failed = refusal(result);
-      // A dry run passed, so this is not expected; earlier modules are already applied.
       if (failed) {
+        // The first call applied nothing; after a dry run passed, a later refusal is not
+        // expected and leaves the earlier modules applied.
         return {
-          status: "error",
+          status: index === 0 ? failed.status : "error",
           detail: `${fileName(item.url)}: ${failed.detail}`,
         };
       }
