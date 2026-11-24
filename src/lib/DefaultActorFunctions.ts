@@ -62,6 +62,46 @@ const AsyncFunction = Object.getPrototypeOf(async function () {})
  * functions win over these defaults. Errors are returned rather than thrown so
  * that a bad expression from the agent REPL cannot take the worker down.
  */
+function inspectEvalResult(result: unknown): string {
+  if (typeof Deno !== "undefined" && typeof Deno.inspect === "function") {
+    return Deno.inspect(result, {
+      depth: 8,
+      iterableLimit: 200,
+      strAbbreviateSize: 20_000,
+      getters: false,
+      colors: false,
+    });
+  }
+  if (typeof result === "string") return JSON.stringify(result);
+  if (
+    result === null || result === undefined || typeof result === "number" ||
+    typeof result === "boolean" || typeof result === "bigint"
+  ) {
+    return String(result);
+  }
+  try {
+    const seen = new WeakSet<object>();
+    const json = JSON.stringify(
+      result,
+      (_key, value) => {
+        if (typeof value === "bigint") return `${value}n`;
+        if (typeof value === "object" && value !== null) {
+          if (seen.has(value)) return "[Circular]";
+          seen.add(value);
+          if (value instanceof Map) return Object.fromEntries(value.entries());
+          if (value instanceof Set) return [...value];
+        }
+        return value;
+      },
+      2,
+    );
+    if (json !== undefined) return json.length > 20_000 ? `${json.slice(0, 20_000)}…` : json;
+  } catch {
+    // fall through
+  }
+  return String(result);
+}
+
 async function evaluateActorJs(code: string, state: unknown) {
   const names = ["state", "PostMan", "globalThis"];
   const values = [state, PostMan, globalThis];
@@ -77,13 +117,7 @@ async function evaluateActorJs(code: string, state: unknown) {
     return {
       ok: true,
       type: result === null ? "null" : typeof result,
-      inspected: Deno.inspect(result, {
-        depth: 8,
-        iterableLimit: 200,
-        strAbbreviateSize: 20_000,
-        getters: false,
-        colors: false,
-      }),
+      inspected: inspectEvalResult(result),
     };
   } catch (error) {
     return {
