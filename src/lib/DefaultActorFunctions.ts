@@ -44,6 +44,10 @@ function internalPostMan() {
         payload: unknown,
         actorId: ActorId,
       ) => unknown | Promise<unknown>;
+      __HOTPATCHED__?: (
+        payload: { functions: string[] },
+        actorId: ActorId,
+      ) => unknown | Promise<unknown>;
     };
     worker: Worker;
     PostMessage: (...args: unknown[]) => unknown;
@@ -243,6 +247,28 @@ export const functions = {
       snapshot: typeof InternalPostMan.functions.__SNAPSHOT__ === "function",
       restore: typeof InternalPostMan.functions.__RESTORE__ === "function",
     };
+  },
+  /**
+   * For hot reload: patch changed modules into this worker in place (`HotPatch.ts`). Then
+   * `__HOTPATCHED__`, if defined, runs (for example to re-render with the new code).
+   */
+  HOTPATCH: async (
+    payload: { modules: import("./HotPatch.ts").PatchModule[] },
+  ) => {
+    const { applyPatches } = await import("./HotPatch.ts");
+    const result = await applyPatches(payload?.modules ?? []);
+    if (result.status === "patched") {
+      const InternalPostMan = internalPostMan();
+      try {
+        await InternalPostMan.functions.__HOTPATCHED__?.(
+          { functions: result.functions ?? [] },
+          InternalPostMan.state.id,
+        );
+      } catch (error) {
+        LogChannel.log("postalservice", `__HOTPATCHED__ failed: ${error}`);
+      }
+    }
+    return result;
   },
   SNAPSHOT: async (payload: unknown) => {
     const InternalPostMan = internalPostMan();

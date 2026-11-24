@@ -87,8 +87,9 @@ Deno.test("hot reload follows the module graph and keeps snapshot state", async 
       after.count === 3,
       `snapshot state survives: ${JSON.stringify(after)}`,
     );
-    assert(
-      lines.some((l) => l.includes(`${plainId} has no __SNAPSHOT__`)),
+    // Actors are handled one after another, in no fixed order.
+    await until(
+      () => lines.some((l) => l.includes(`${plainId} has no __SNAPSHOT__`)),
       `actor without hooks is reported: ${lines.join(" | ")}`,
     );
     assert(
@@ -198,6 +199,86 @@ Deno.test("hot reload waits for the check command to pass", async () => {
       after.version === "v3" && after.count === 3,
       `after: ${JSON.stringify(after)}`,
     );
+  } finally {
+    hot?.stop();
+    await postal.shutdownAll({ bestEffort: true, timeoutMs: 2_000 });
+    PostalService.actors.clear();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+// No snapshot hooks: a function-body change is patched in place, module state survives.
+const patchable = `
+import { actorState, PostMan } from "${mod}";
+import { describe } from "./helper.ts";
+const state = actorState({ name: "hotPatched", patchedCalls: 0 });
+let calls = 0;
+new PostMan(state, {
+  __INIT__: () => {},
+  CALL: () => describe(++calls),
+  PATCHED: () => state.patchedCalls,
+  __HOTPATCHED__: () => { state.patchedCalls++; },
+});
+`;
+
+Deno.test("hot reload patches function changes in place", async () => {
+  const dir = await Deno.makeTempDir({
+    dir: new URL(".", import.meta.url).pathname,
+    prefix: "hot-",
+  });
+  const helper = `${dir}/helper.ts`;
+  await Deno.writeTextFile(
+    helper,
+    `export function describe(n: number): string {\n  return "v1 " + n;\n}\n`,
+  );
+  await Deno.writeTextFile(`${dir}/actor.ts`, patchable);
+
+  PostalService.actors.clear();
+  const postal = new PostalService();
+  const lines: string[] = [];
+  const call = (target: ActorId, type: string) =>
+    postal.PostMessage({ target, type, payload: null }, true) as Promise<
+      unknown
+    >;
+  let hot: Awaited<ReturnType<PostalService["enableHotReload"]>> | null = null;
+  try {
+    const actor = await postal.add(`file://${dir}/actor.ts`);
+    hot = await postal.enableHotReload({
+      log: (line) => lines.push(line),
+      debounceMs: 50,
+    });
+    assert(await call(actor, "CALL") === "v1 1", "v1 first");
+
+    await Deno.writeTextFile(
+      helper,
+      `export function describe(n: number): string {\n  return "v2 " + n;\n}\n`,
+    );
+    await until(
+      () => lines.some((l) => l.includes(`patched ${actor}`)),
+      "patch",
+    );
+    assert(
+      lines.some((l) => l.includes(`patched ${actor} (describe)`)),
+      `names the changed function: ${lines.join(" | ")}`,
+    );
+    assert(await call(actor, "CALL") === "v2 2", "new code, module state kept");
+    assert(await call(actor, "PATCHED") === 1, "__HOTPATCHED__ ran");
+
+    // A new export is a top-level change: refused, and without __SNAPSHOT__ only reported.
+    lines.length = 0;
+    await Deno.writeTextFile(
+      helper,
+      `export function describe(n: number): string {\n  return "v3 " + n;\n}\nexport const extra = 1;\n`,
+    );
+    await until(
+      () => lines.some((l) => l.includes("restart to apply")),
+      "refusal",
+    );
+    assert(
+      lines.some((l) => l.includes("top-level code changed")),
+      `says why: ${lines.join(" | ")}`,
+    );
+    assert(await call(actor, "CALL") === "v2 3", "old code still runs");
   } finally {
     hot?.stop();
     await postal.shutdownAll({ bestEffort: true, timeoutMs: 2_000 });

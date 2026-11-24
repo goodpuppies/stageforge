@@ -99,3 +99,19 @@ with no route here teaches the reply route; a message for an actor that is not l
 so a connection never relays. Remote actors are reached from actors, not from the hub itself.
 JSON carriers keep BigInts, `Uint8Array`s and `ArrayBuffer`s (bytes as base64) but no transfers.
 Better paths are negotiated between the actors afterwards (`Transport.open`), never advertised.
+
+## Hot reload
+
+`await postal.enableHotReload({ check: ["deno", "task", "check"] })` watches the module graph
+of every local actor and of the main process (Deno only). On a change it runs `check` (nothing
+applies unless it passes), emits the changed files exactly as Deno does, and patches them into
+each isolate that loaded them through V8's `Debugger.setScriptSource` (`src/lib/HotPatch.ts`).
+Nothing restarts: module variables, timers, sockets and child processes survive, existing
+closures run the new code from their next call, and the actor's `__HOTPATCHED__` hook runs
+(for example to re-render).
+
+A patch is refused when it changes the module's top-level code (imports, exports, constants,
+the handler object) or `__INIT__`, since those already ran, or when V8 blocks it. The actor
+then reloads instead (snapshot, shutdown, recreate with the same id, restore) if it defines
+`__SNAPSHOT__`; otherwise, like a refused patch to the main process, it is reported as needing
+a restart.

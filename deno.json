@@ -4,6 +4,8 @@
   "exports": "./mod.ts",
   "license": "MIT",
   "imports": {
-    "@mommysgoodpuppy/logchannel": "jsr:@mommysgoodpuppy/logchannel@^0.1.0"
+    "@mommysgoodpuppy/logchannel": "jsr:@mommysgoodpuppy/logchannel@^0.1.0",
+    "@deno/emit": "jsr:@deno/emit@^0.46.0",
+    "acorn": "npm:acorn@^8.19.0"
   }
 }

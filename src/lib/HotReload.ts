@@ -1,22 +1,30 @@
 /**
- * Hot reload for local actors, driven by each actor's module graph (Deno only).
+ * Hot reload for local actors and the main process, driven by each module graph (Deno only).
  *
  * `postal.enableHotReload()` resolves every local actor's import graph with
- * `deno info --json`, watches the directories of those files, and when a file
- * changes reloads the actors whose graph contains it (`PostalService.reload`:
- * snapshot, shutdown, recreate with the same id, restore).
+ * `deno info --json`, watches the directories of those files, and when files change:
  *
- * An actor opts in by defining `__SNAPSHOT__` (returning `null` is fine for a
- * stateless actor). Reloading one without it would bring it back unconfigured,
- * so those, and changes to the main process's own modules, are only reported.
- *
- * A change that no longer parses leaves the running actor alone: the graph is
- * re-read before reloading and a module error skips the reload. With `check`
- * (for example the project's type check), nothing reloads unless it passes.
+ * 1. runs `check` if given (for example the project's type check); nothing applies unless
+ *    it passes;
+ * 2. emits each changed file as Deno would; a file that does not parse applies nothing;
+ * 3. patches the new code into every isolate that loaded it, the main process included
+ *    (`HotPatch.ts`). Module variables, timers, sockets and child processes survive, and the
+ *    actor's `__HOTPATCHED__` runs afterwards;
+ * 4. when a patch is refused (top-level code or `__INIT__` changed, or V8 blocks it), reloads
+ *    the actor instead (`PostalService.reload`: snapshot, shutdown, recreate with the same id,
+ *    restore). Only actors defining `__SNAPSHOT__` reload; the others, and refused patches to
+ *    the main process, are reported as needing a restart.
  */
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 import type { ActorId } from "./types.ts";
 import type { PostalService } from "./PostalService.ts";
+import {
+  applyPatches,
+  denoCompilerOptions,
+  emitModule,
+  type PatchModule,
+  type PatchResult,
+} from "./HotPatch.ts";
 
 export type HotReloadOptions = {
   /**
@@ -34,6 +42,8 @@ export type HotReloadOptions = {
    * and its output is logged.
    */
   check?: string[];
+  /** Compiler options Deno emits with (default: `compilerOptions` of the nearest deno.json). */
+  compilerOptions?: Record<string, unknown>;
 };
 
 type Graph = { files: Set<string>; error: string | null };
@@ -60,6 +70,7 @@ export class HotReload {
   private readonly debounceMs: number;
   private readonly log: (line: string) => void;
   private readonly check: string[] | null;
+  private compilerOptions: Record<string, unknown> | null;
 
   constructor(
     private readonly postal: PostalService,
@@ -69,6 +80,7 @@ export class HotReload {
     this.debounceMs = options.debounceMs ?? 150;
     this.log = options.log ?? ((line) => console.log(line));
     this.check = options.check?.length ? options.check : null;
+    this.compilerOptions = options.compilerOptions ?? null;
   }
 
   /** Resolves the graphs of the main module and every current local actor, then watches. */
@@ -172,10 +184,6 @@ export class HotReload {
     const changed = [...this.pending];
     this.pending.clear();
     const names = changed.map((f) => f.split(/[\\/]/).pop()).join(", ");
-
-    if (changed.some((f) => this.mainFiles.has(f))) {
-      this.log(`[hot] ${names}: main-process code changed; restart to apply`);
-    }
     const actors = this.postal.localActors();
     // Newest first, like shutdown: children before the actors that made them.
     const affected = [...this.graphs.entries()]
@@ -184,19 +192,53 @@ export class HotReload {
       )
       .map(([id]) => id)
       .reverse();
-    const reloadable: ActorId[] = [];
+    const mainChanged = changed.filter((f) => this.mainFiles.has(f));
+    if (!affected.length && !mainChanged.length) return this.rewatch();
+    if (this.check && !(await this.passesCheck(names))) return this.rewatch();
+
+    // Emit once per file; a file that does not emit does not parse, and nothing changes.
+    const relevant = changed.filter((f) =>
+      mainChanged.includes(f) ||
+      affected.some((id) => this.graphs.get(id)!.files.has(f))
+    );
+    const emitted = new Map<string, string>();
+    this.compilerOptions ??= await denoCompilerOptions();
+    for (const file of relevant) {
+      try {
+        emitted.set(file, await emitModule(file, this.compilerOptions));
+      } catch (error) {
+        this.log(
+          `[hot] ${
+            file.split(/[\\/]/).pop()
+          } not applied, its code does not load:\n${
+            error instanceof Error ? error.message : error
+          }`,
+        );
+        return this.rewatch();
+      }
+    }
+    const modulesOf = (files: string[]): PatchModule[] =>
+      files.filter((f) => emitted.has(f)).map((f) => ({
+        url: toFileUrl(f),
+        source: emitted.get(f)!,
+      }));
+
+    if (mainChanged.length) {
+      const result = await applyPatches(modulesOf(mainChanged));
+      this.report(names, "main process", result, "restart to apply");
+    }
     for (const id of affected) {
-      if (await this.reloadable(id)) reloadable.push(id);
-      else {this.log(
-          `[hot] ${names}: ${id} has no __SNAPSHOT__; restart to apply`,
-        );}
-    }
-    if (reloadable.length && this.check && !(await this.passesCheck(names))) {
-      this.rewatch();
-      return;
-    }
-    for (const id of reloadable) {
       if (this.stopped) return;
+      const files = changed.filter((f) => this.graphs.get(id)!.files.has(f));
+      const result = await this.patch(id, modulesOf(files));
+      if (applied(result)) {
+        this.report(names, id, result);
+        continue;
+      }
+      if (!(await this.reloadable(id))) {
+        this.report(names, id, result, "has no __SNAPSHOT__; restart to apply");
+        continue;
+      }
       const graph = await this.refresh(id);
       if (graph?.error) {
         this.log(
@@ -206,7 +248,11 @@ export class HotReload {
       }
       try {
         const info = await this.postal.reload(id);
-        this.log(`[hot] ${names}: reloaded ${id} (#${info.reloadCount})`);
+        this.log(
+          `[hot] ${names}: reloaded ${id} (#${info.reloadCount}; ${
+            result.detail ?? result.status
+          })`,
+        );
       } catch (error) {
         this.log(
           `[hot] ${id} reload failed: ${
@@ -216,6 +262,57 @@ export class HotReload {
       }
     }
     this.rewatch();
+  }
+
+  private async patch(
+    id: ActorId,
+    modules: PatchModule[],
+  ): Promise<PatchResult> {
+    try {
+      const result = await Promise.race([
+        this.postal.PostMessage({
+          target: id,
+          type: "HOTPATCH",
+          payload: { modules },
+        }, true),
+        new Promise((resolve) =>
+          setTimeout(
+            () => resolve({ status: "error", detail: "no answer to HOTPATCH" }),
+            10_000,
+          )
+        ),
+      ]) as PatchResult | null;
+      return result?.status
+        ? result
+        : { status: "error", detail: "no HOTPATCH support" };
+    } catch (error) {
+      return {
+        status: "error",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private report(
+    names: string,
+    who: string,
+    result: PatchResult,
+    otherwise?: string,
+  ): void {
+    if (result.status === "patched") {
+      const fns = result.functions?.length
+        ? ` (${result.functions.join(", ")})`
+        : "";
+      this.log(`[hot] ${names}: patched ${who}${fns}`);
+    } else if (result.status === "unchanged" || result.status === "absent") {
+      return;
+    } else {
+      this.log(
+        `[hot] ${names}: ${who} ${otherwise ?? "not patched"}: ${
+          result.detail ?? result.status
+        }`,
+      );
+    }
   }
 
   private async passesCheck(names: string): Promise<boolean> {
@@ -285,6 +382,20 @@ async function moduleGraph(url: string): Promise<Graph> {
     error = `deno info failed for ${url}: ${cause}`;
   }
   return { files, error };
+}
+
+function applied(result: PatchResult): boolean {
+  return result.status === "patched" || result.status === "unchanged" ||
+    result.status === "absent";
+}
+
+function toFileUrl(path: string): string {
+  const normalized = path.replaceAll("\\", "/");
+  return new URL(
+    `file://${normalized.startsWith("/") ? "" : "/"}${
+      normalized.split("/").map(encodeURIComponent).join("/")
+    }`,
+  ).href;
 }
 
 function fromFileUrl(url: string): string {
