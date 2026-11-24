@@ -134,3 +134,74 @@ Deno.test("hot reload follows the module graph and keeps snapshot state", async 
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("hot reload waits for the check command to pass", async () => {
+  const dir = await Deno.makeTempDir({
+    dir: new URL(".", import.meta.url).pathname,
+    prefix: "hot-",
+  });
+  const helper = `${dir}/helper.ts`;
+  await Deno.writeTextFile(helper, `export const VERSION = "v1";\n`);
+  await Deno.writeTextFile(`${dir}/counter.ts`, reloadable);
+  await Deno.writeTextFile(`${dir}/check`, "fail");
+
+  PostalService.actors.clear();
+  const postal = new PostalService();
+  const lines: string[] = [];
+  const call = (target: ActorId, type: string) =>
+    postal.PostMessage({ target, type, payload: null }, true) as Promise<
+      unknown
+    >;
+  let hot: Awaited<ReturnType<PostalService["enableHotReload"]>> | null = null;
+  try {
+    const counter = await postal.add(`file://${dir}/counter.ts`);
+    hot = await postal.enableHotReload({
+      log: (line) => lines.push(line),
+      debounceMs: 50,
+      check: [
+        Deno.execPath(),
+        "eval",
+        `Deno.exit(Deno.readTextFileSync(${
+          JSON.stringify(`${dir}/check`)
+        }) === "ok" ? 0 : 1)`,
+      ],
+    });
+    await call(counter, "BUMP");
+
+    // Parses fine, but the check fails: the running actor keeps its code.
+    await Deno.writeTextFile(helper, `export const VERSION = "v2";\n`);
+    await until(
+      () => lines.some((l) => l.includes("failed")),
+      "check failure report",
+    );
+    const blocked = await call(counter, "BUMP") as {
+      version: string;
+      count: number;
+    };
+    assert(
+      blocked.version === "v1" && blocked.count === 2,
+      `blocked: ${JSON.stringify(blocked)}`,
+    );
+
+    // Check passes on the next change.
+    await Deno.writeTextFile(`${dir}/check`, "ok");
+    await Deno.writeTextFile(helper, `export const VERSION = "v3";\n`);
+    await until(
+      () => lines.some((l) => l.includes(`reloaded ${counter}`)),
+      "reload after check passes",
+    );
+    const after = await call(counter, "BUMP") as {
+      version: string;
+      count: number;
+    };
+    assert(
+      after.version === "v3" && after.count === 3,
+      `after: ${JSON.stringify(after)}`,
+    );
+  } finally {
+    hot?.stop();
+    await postal.shutdownAll({ bestEffort: true, timeoutMs: 2_000 });
+    PostalService.actors.clear();
+    await Deno.remove(dir, { recursive: true });
+  }
+});

@@ -11,7 +11,8 @@
  * so those, and changes to the main process's own modules, are only reported.
  *
  * A change that no longer parses leaves the running actor alone: the graph is
- * re-read before reloading and a module error skips the reload.
+ * re-read before reloading and a module error skips the reload. With `check`
+ * (for example the project's type check), nothing reloads unless it passes.
  */
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 import type { ActorId } from "./types.ts";
@@ -27,6 +28,12 @@ export type HotReloadOptions = {
   debounceMs?: number;
   /** Where status lines go (default `console.log`). */
   log?: (line: string) => void;
+  /**
+   * A command that must succeed before anything reloads, e.g. the project's type check
+   * (`["deno", "task", "check"]`). Runs once per batch of changes; on failure nothing reloads
+   * and its output is logged.
+   */
+  check?: string[];
 };
 
 type Graph = { files: Set<string>; error: string | null };
@@ -52,6 +59,7 @@ export class HotReload {
   private readonly exclude: string[];
   private readonly debounceMs: number;
   private readonly log: (line: string) => void;
+  private readonly check: string[] | null;
 
   constructor(
     private readonly postal: PostalService,
@@ -60,6 +68,7 @@ export class HotReload {
     this.exclude = options.excludeSegments ?? DEFAULT_EXCLUDE;
     this.debounceMs = options.debounceMs ?? 150;
     this.log = options.log ?? ((line) => console.log(line));
+    this.check = options.check?.length ? options.check : null;
   }
 
   /** Resolves the graphs of the main module and every current local actor, then watches. */
@@ -175,12 +184,19 @@ export class HotReload {
       )
       .map(([id]) => id)
       .reverse();
+    const reloadable: ActorId[] = [];
     for (const id of affected) {
+      if (await this.reloadable(id)) reloadable.push(id);
+      else {this.log(
+          `[hot] ${names}: ${id} has no __SNAPSHOT__; restart to apply`,
+        );}
+    }
+    if (reloadable.length && this.check && !(await this.passesCheck(names))) {
+      this.rewatch();
+      return;
+    }
+    for (const id of reloadable) {
       if (this.stopped) return;
-      if (!(await this.reloadable(id))) {
-        this.log(`[hot] ${names}: ${id} has no __SNAPSHOT__; restart to apply`);
-        continue;
-      }
       const graph = await this.refresh(id);
       if (graph?.error) {
         this.log(
@@ -200,6 +216,32 @@ export class HotReload {
       }
     }
     this.rewatch();
+  }
+
+  private async passesCheck(names: string): Promise<boolean> {
+    const [command, ...args] = this.check!;
+    const started = performance.now();
+    const output = await new Deno.Command(command, {
+      args,
+      cwd: Deno.cwd(),
+      stdout: "piped",
+      stderr: "piped",
+    }).output().catch((error) => ({
+      success: false,
+      stdout: new TextEncoder().encode(String(error)),
+      stderr: new Uint8Array(),
+    }));
+    if (output.success) return true;
+    const text = (new TextDecoder().decode(output.stdout) +
+      new TextDecoder().decode(output.stderr)).trim().split("\n");
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    this.log(
+      `[hot] ${names}: not reloaded, \`${
+        this.check!.join(" ")
+      }\` failed (${seconds}s):\n` +
+        text.slice(-30).join("\n"),
+    );
+    return false;
   }
 
   private async reloadable(id: ActorId): Promise<boolean> {
