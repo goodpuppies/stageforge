@@ -367,8 +367,8 @@ export class Transport {
     if (this.#isClosed) return;
     this.#isClosed = true;
     openTransports.delete(this);
-    releaseSignalChannel(this.info.id, reason ?? "transport closed");
     this.kindConnection.close(reason);
+    releaseSignalChannel(this.info.id, reason ?? "transport closed");
   }
 
   /** @internal The kind's frame link, for the message layer. */
