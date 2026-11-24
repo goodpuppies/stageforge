@@ -95,7 +95,9 @@ function inspectEvalResult(result: unknown): string {
       },
       2,
     );
-    if (json !== undefined) return json.length > 20_000 ? `${json.slice(0, 20_000)}…` : json;
+    if (json !== undefined) {
+      return json.length > 20_000 ? `${json.slice(0, 20_000)}…` : json;
+    }
   } catch {
     // fall through
   }
@@ -109,7 +111,10 @@ async function evaluateActorJs(code: string, state: unknown) {
     let evaluator: (...values: unknown[]) => Promise<unknown>;
     try {
       // Prefer expression form so `state.foo` returns a value without `return`.
-      evaluator = new AsyncFunction(...names, `"use strict"; return (${code}\n);`);
+      evaluator = new AsyncFunction(
+        ...names,
+        `"use strict"; return (${code}\n);`,
+      );
     } catch {
       evaluator = new AsyncFunction(...names, `"use strict"; ${code}`);
     }
@@ -122,7 +127,9 @@ async function evaluateActorJs(code: string, state: unknown) {
   } catch (error) {
     return {
       ok: false,
-      error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+      error: error instanceof Error
+        ? (error.stack ?? error.message)
+        : String(error),
     };
   }
 }
@@ -229,6 +236,14 @@ export const functions = {
       };
     }
   },
+  /** For hot reload: which lifecycle hooks this actor defines. */
+  HOTINFO: () => {
+    const InternalPostMan = internalPostMan();
+    return {
+      snapshot: typeof InternalPostMan.functions.__SNAPSHOT__ === "function",
+      restore: typeof InternalPostMan.functions.__RESTORE__ === "function",
+    };
+  },
   SNAPSHOT: async (payload: unknown) => {
     const InternalPostMan = internalPostMan();
     return await InternalPostMan.functions.__SNAPSHOT__?.(
@@ -255,7 +270,9 @@ export const functions = {
     const InternalPostMan = internalPostMan();
     const ids = Array.isArray(payload) ? payload : [payload];
     for (const id of ids) {
-      if (typeof id === "string" && id) InternalPostMan.state.addressBook.add(id);
+      if (typeof id === "string" && id) {
+        InternalPostMan.state.addressBook.add(id);
+      }
     }
     LogChannel.log(
       "postmanNetwork",
@@ -270,7 +287,9 @@ export const functions = {
     const InternalPostMan = internalPostMan();
     const ids = Array.isArray(payload) ? payload : [payload];
     for (const id of ids) {
-      if (typeof id === "string" && id) InternalPostMan.state.addressBook.delete(id);
+      if (typeof id === "string" && id) {
+        InternalPostMan.state.addressBook.delete(id);
+      }
     }
     LogChannel.log(
       "postmanNetwork",

@@ -1,6 +1,7 @@
 export * from "./lib/PostMan.ts";
 export * from "./lib/PostalService.ts";
 export type { ActorShutdownOptions } from "./lib/ActorLifecycle.ts";
+export type { HotReload, HotReloadOptions } from "./lib/HotReload.ts";
 export * from "./lib/types.ts";
 export * from "./lib/collectTransferables.ts";
 export * from "./lib/WebSocketWorker.ts";

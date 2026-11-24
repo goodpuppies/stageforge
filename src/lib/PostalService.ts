@@ -176,7 +176,10 @@ export class PostalService {
     let systemHandlers: GenericActorFunctions | undefined = functions;
     if (typeof customWorkerClassOrFunctions === "function") {
       customWorkerClass = customWorkerClassOrFunctions;
-    } else if (customWorkerClassOrFunctions && typeof customWorkerClassOrFunctions === "object") {
+    } else if (
+      customWorkerClassOrFunctions &&
+      typeof customWorkerClassOrFunctions === "object"
+    ) {
       systemHandlers = customWorkerClassOrFunctions;
     }
     if (customWorkerClass) {
@@ -189,14 +192,34 @@ export class PostalService {
     }
     setTransportEndpoint({
       id: () => System as unknown as ActorId,
-      post: <T>(target: ActorId, type: string, payload: unknown, transfer?: Transferable[]) =>
+      post: <T>(
+        target: ActorId,
+        type: string,
+        payload: unknown,
+        transfer?: Transferable[],
+      ) =>
         this.PostMessage(
-          { target, type, payload, ...(transfer?.length ? { transfer } : {}) } as never,
+          {
+            target,
+            type,
+            payload,
+            ...(transfer?.length ? { transfer } : {}),
+          } as never,
           true,
         ) as Promise<T>,
-      postNoReply: (target: ActorId, type: string, payload: unknown, transfer?: Transferable[]) =>
+      postNoReply: (
+        target: ActorId,
+        type: string,
+        payload: unknown,
+        transfer?: Transferable[],
+      ) =>
         this.PostMessage(
-          { target, type, payload, ...(transfer?.length ? { transfer } : {}) } as never,
+          {
+            target,
+            type,
+            payload,
+            ...(transfer?.length ? { transfer } : {}),
+          } as never,
           false,
         ),
     });
@@ -426,9 +449,10 @@ export class PostalService {
         () => void this.reannounce(),
         options.reannounceMs ?? TOPIC_REANNOUNCE_MS,
       ) as unknown as number;
-      (globalThis as { Deno?: { unrefTimer(id: number): void } }).Deno?.unrefTimer(
-        this.reannounceTimer,
-      );
+      (globalThis as { Deno?: { unrefTimer(id: number): void } }).Deno
+        ?.unrefTimer(
+          this.reannounceTimer,
+        );
     }
   }
 
@@ -438,7 +462,9 @@ export class PostalService {
    */
   registerRemoteCarrier(kind: RemoteCarrierKind): this {
     if (!kind.publishable) {
-      throw new Error(`Carrier ${kind.kind} is not safe to publish in topic records`);
+      throw new Error(
+        `Carrier ${kind.kind} is not safe to publish in topic records`,
+      );
     }
     this.remoteCarrier = kind;
     this.remoteEndpoint = null;
@@ -464,7 +490,9 @@ export class PostalService {
     const kind = this.remoteCarrier;
     if (!kind) return null;
     this.remoteEndpoint ??= kind.listen((carrier) =>
-      this.track(new RemoteConnection(this.remoteHost, carrier, kind.kind, null))
+      this.track(
+        new RemoteConnection(this.remoteHost, carrier, kind.kind, null),
+      )
     );
     try {
       return await this.remoteEndpoint;
@@ -497,7 +525,9 @@ export class PostalService {
     if (!dialing) {
       dialing = kind.connect(endpoint)
         .then((carrier) =>
-          this.track(new RemoteConnection(this.remoteHost, carrier, kind.kind, endpoint))
+          this.track(
+            new RemoteConnection(this.remoteHost, carrier, kind.kind, endpoint),
+          )
         )
         .finally(() => this.dialing.delete(key));
       this.dialing.set(key, dialing);
@@ -542,10 +572,18 @@ export class PostalService {
     for (const other of members) {
       if (other === member) continue;
       if (this.isLocal(other)) {
-        this.PostMessage({ target: other, type: "ADDCONTACT", payload: member });
+        this.PostMessage({
+          target: other,
+          type: "ADDCONTACT",
+          payload: member,
+        });
       }
       if (local) {
-        this.PostMessage({ target: member, type: "ADDCONTACT", payload: other });
+        this.PostMessage({
+          target: member,
+          type: "ADDCONTACT",
+          payload: other,
+        });
       }
     }
   }
@@ -593,7 +631,8 @@ export class PostalService {
     let connection = via;
     if (!connection && !PostalService.actors.has(record.actorId)) {
       const kind = this.remoteCarrier;
-      const route = kind && record.routes.find((r) => r.transport === kind.kind);
+      const route = kind &&
+        record.routes.find((r) => r.transport === kind.kind);
       if (!route) return; // Not reachable from here; it will reach us when it hears our record.
       connection = await this.connectTo(route.endpoint);
       connection.attach(record.actorId);
@@ -604,9 +643,13 @@ export class PostalService {
     const learnedRoute = this.remoteCarrier &&
       record.routes.find((r) => r.transport === this.remoteCarrier!.kind);
     if (learnedRoute && learnedRoute.endpoint != null) {
-      if (connection && connection.endpoint == null) connection.endpoint = learnedRoute.endpoint;
+      if (connection && connection.endpoint == null) {
+        connection.endpoint = learnedRoute.endpoint;
+      }
       const entry = PostalService.actors.get(record.actorId);
-      if (entry && entry.proxyEndpoint == null) entry.proxyEndpoint = learnedRoute.endpoint;
+      if (entry && entry.proxyEndpoint == null) {
+        entry.proxyEndpoint = learnedRoute.endpoint;
+      }
     }
     this.addMember(topic, record.actorId);
     if (via || !connection) return;
@@ -624,7 +667,9 @@ export class PostalService {
     if (!this.signalingClient) return;
     for (const topic of PostalService.topicRegistry.keys()) {
       for (const actorId of this.localMembers(topic)) {
-        this.signalingClient.publish(await this.ownRecord("join", topic, actorId));
+        this.signalingClient.publish(
+          await this.ownRecord("join", topic, actorId),
+        );
       }
     }
   }
@@ -649,7 +694,10 @@ export class PostalService {
       if (actor?.proxyTransport && actor.proxyEndpoint != null) {
         return {
           actorId,
-          routes: [{ transport: actor.proxyTransport, endpoint: actor.proxyEndpoint }],
+          routes: [{
+            transport: actor.proxyTransport,
+            endpoint: actor.proxyEndpoint,
+          }],
         };
       }
       return null;
@@ -730,7 +778,11 @@ export class PostalService {
       else this.addMember(topic, actorId);
       if (this.signalingClient) {
         this.signalingClient.publish(
-          await this.ownRecord(payload.delete ? "leave" : "join", topic, actorId),
+          await this.ownRecord(
+            payload.delete ? "leave" : "join",
+            topic,
+            actorId,
+          ),
         );
       }
     },
@@ -860,7 +912,35 @@ export class PostalService {
       createdAt: Date.now(),
       reloadCount: 0,
     });
+    // Also runs for the replacement a reload creates, which re-reads its graph.
+    if (this.hot) void this.hot.track(id);
     return id;
+  }
+
+  private hot: import("./HotReload.ts").HotReload | null = null;
+
+  /**
+   * Reloads local actors in place when files in their module graph change (Deno
+   * only; see `HotReload.ts`). Actors opt in by defining `__SNAPSHOT__`.
+   */
+  async enableHotReload(
+    options?: import("./HotReload.ts").HotReloadOptions,
+  ): Promise<import("./HotReload.ts").HotReload> {
+    if (this.hot) return this.hot;
+    const { HotReload } = await import("./HotReload.ts");
+    const hot = new HotReload(this, options);
+    this.hot = hot;
+    await hot.start();
+    return hot;
+  }
+
+  /** Actors this process created and owns (not external proxies). */
+  localActors(): Map<ActorId, ActorW> {
+    return new Map(
+      [...PostalService.actors].filter(([, actor]) =>
+        actor.ownership !== "external"
+      ),
+    );
   }
 
   async reload(actorId: ActorId): Promise<ActorInspectInfo> {
@@ -1106,7 +1186,9 @@ export class PostalService {
       : resolveActorId(message.target); // or however target is determined
     if (Array.isArray(actualTarget)) {
       if (cb) {
-        return Promise.reject(new Error("Cannot use callback with multiple targets"));
+        return Promise.reject(
+          new Error("Cannot use callback with multiple targets"),
+        );
       }
       for (const target of actualTarget) {
         this.PostMessage({ ...message, target } as MessageFrom<T>);
@@ -1188,5 +1270,4 @@ export class PostalService {
   }
 
   //#endregion
-
 }
