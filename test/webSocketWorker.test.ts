@@ -72,7 +72,7 @@ Deno.test("IPCWorker hosts a Stageforge actor in another process", async () => {
     "cross-process transfer lists should fail synchronously",
   );
 
-  await postal.murder(actorId);
+  await postal.shutdown(actorId);
   const status = await timeout(actor.worker.finished, 5_000);
   assert(
     status.success,

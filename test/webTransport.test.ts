@@ -199,15 +199,7 @@ Deno.test("webtransport: actors negotiate it and run the message layer over it",
     );
   } finally {
     for (const id of [a, b]) {
-      await timeout(
-        postal.PostMessage(
-          { target: id, type: "SHUTDOWN", payload: null },
-          true,
-        ),
-        5_000,
-      )
-        .catch(() => {});
-      PostalService.actors.get(id)?.worker.terminate();
+      await postal.shutdown(id, { timeoutMs: 5_000, bestEffort: true });
     }
     PostalService.actors.clear();
   }

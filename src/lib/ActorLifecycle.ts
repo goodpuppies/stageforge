@@ -64,11 +64,33 @@ export function inspectActors(
   }));
 }
 
+export type ActorShutdownOptions = {
+  /** Passed to the actor's `__SHUTDOWN__` hook (default `"shutdown"`). */
+  reason?: string;
+  /** Max ms to wait for `__SHUTDOWN__` before timing out (default 5000). */
+  timeoutMs?: number;
+  /**
+   * Terminate the worker and remove it from `PostalService.actors` after the hook finishes
+   * (default `true`). Pass `false` for process-exit native teardown where in-process workers
+   * stay idle until `Deno.exit` (IPC child processes are still terminated cleanly).
+   */
+  terminate?: boolean;
+  /**
+   * When `true`, log and continue (terminating anyway) if the actor's hook fails or
+   * times out. By default that throws and leaves the worker alive: forgetting a worker
+   * that has not acknowledged native teardown would recreate the FFI lifetime race.
+   */
+  bestEffort?: boolean;
+};
+
 export async function shutdownActor(
   post: Post,
   actorId: ActorId,
-  reason: "reload" | "reboot" | "murder",
+  reason: string,
+  options?: { closeWorker?: boolean; timeoutMs?: number; bestEffort?: boolean },
 ): Promise<void> {
+  const closeWorker = options?.closeWorker ?? true;
+  const timeoutMs = options?.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
   try {
     LogChannel.log(
       "postalserviceCreate",
@@ -76,10 +98,14 @@ export async function shutdownActor(
     );
     await Promise.race([
       post(
-        { target: actorId, type: "SHUTDOWN_AND_CLOSE", payload: { reason } },
+        {
+          target: actorId,
+          type: closeWorker ? "SHUTDOWN_AND_CLOSE" : "SHUTDOWN",
+          payload: { reason },
+        },
         true,
       ),
-      timeout(`SHUTDOWN timed out for ${actorId}`, SHUTDOWN_TIMEOUT_MS),
+      timeout(`SHUTDOWN timed out for ${actorId}`, timeoutMs),
     ]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -87,6 +113,7 @@ export async function shutdownActor(
       "postalservice",
       `shutdown hook failed for ${actorId}: ${message}`,
     );
+    if (options?.bestEffort) return;
     // Do not replace or forget a worker that has not acknowledged native
     // teardown. Continuing would recreate the FFI lifetime race.
     throw new Error(

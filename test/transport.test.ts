@@ -59,15 +59,7 @@ async function withPeers(
     await run(postal, a, b);
   } finally {
     for (const id of [a, b]) {
-      await timeout(
-        postal.PostMessage(
-          { target: id, type: "SHUTDOWN", payload: null },
-          true,
-        ),
-        5_000,
-      )
-        .catch(() => {});
-      PostalService.actors.get(id)?.worker.terminate();
+      await postal.shutdown(id, { timeoutMs: 5_000, bestEffort: true });
     }
     PostalService.actors.clear();
   }
@@ -347,11 +339,7 @@ Deno.test("System proto-actor accepts custom handlers and negotiates messageport
     m.close("done");
   } finally {
     unsub();
-    await timeout(
-      postal.PostMessage({ target: peer, type: "SHUTDOWN", payload: null }, true),
-      5_000,
-    ).catch(() => {});
-    PostalService.actors.get(peer)?.worker.terminate();
+    await postal.shutdown(peer, { timeoutMs: 5_000, bestEffort: true });
     PostalService.actors.clear();
   }
 });

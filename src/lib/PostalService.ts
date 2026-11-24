@@ -39,6 +39,7 @@ import {
 import type { functions as defaultActorApi } from "./DefaultActorFunctions.ts";
 import {
   type ActorInspectInfo,
+  type ActorShutdownOptions,
   inspectActors,
   rebootActorGraph,
   type RebootPayload,
@@ -715,8 +716,11 @@ export class PostalService {
         this.detachProxy(payload);
       } else PostalService.actors.delete(payload);
     },
-    MURDER: async (payload: ActorId) => {
-      await this.murder(payload);
+    SHUTDOWN_ACTOR: async (
+      payload: { actorId: ActorId; options?: ActorShutdownOptions },
+    ) => {
+      await this.shutdown(payload.actorId, payload.options);
+      return true;
     },
     TOPICUPDATE: async (payload: { delete: boolean; name: TopicName }) => {
       const topic = payload.name;
@@ -924,18 +928,65 @@ export class PostalService {
     }
   }
 
-  async murder(address: ActorId): Promise<void> {
+  /**
+   * Shuts a local actor down: runs its `__SHUTDOWN__` hook, then terminates the
+   * worker and forgets it. An external (proxied) actor is only detached. Inside an
+   * actor, use `PostMan.shutdown`.
+   */
+  async shutdown(
+    address: ActorId,
+    options?: ActorShutdownOptions,
+  ): Promise<void> {
     const actor = PostalService.actors.get(address);
-    if (actor?.ownership === "external") {
+    if (!actor) return;
+    if (actor.ownership === "external") {
       this.detachProxy(address);
       return;
     }
-    if (actor) {
-      await shutdownActor(this.lifecyclePost, address, "murder");
+    const terminate = options?.terminate ?? true;
+    await shutdownActor(
+      this.lifecyclePost,
+      address,
+      options?.reason ?? "shutdown",
+      {
+        closeWorker: terminate,
+        timeoutMs: options?.timeoutMs,
+        bestEffort: options?.bestEffort,
+      },
+    );
+    // A child-process worker (IPCWorker) exposes `finished`. It is its own
+    // process: always end it, and wait briefly, so none outlives the host.
+    const finished = (actor.worker as { finished?: unknown }).finished;
+    const childProcess = finished instanceof Promise;
+    if (terminate || childProcess) {
       actor.worker.terminate();
+      if (childProcess) {
+        await Promise.race([
+          finished.catch(() => undefined),
+          new Promise((resolve) => setTimeout(resolve, 2_500)),
+        ]);
+      }
+    }
+    if (terminate) {
       actor.ownerWorker?.terminate();
       PostalService.actors.delete(address);
     }
+  }
+
+  /**
+   * Shuts every local actor down, newest first. Keeps going past failures and throws
+   * them together at the end (unless `bestEffort`, which already swallows them).
+   */
+  async shutdownAll(options?: ActorShutdownOptions): Promise<void> {
+    const errors: unknown[] = [];
+    for (const actorId of [...PostalService.actors.keys()].reverse()) {
+      try {
+        await this.shutdown(actorId, options);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) throw new AggregateError(errors, "shutdownAll failed");
   }
 
   private lifecyclePost = (

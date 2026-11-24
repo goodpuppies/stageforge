@@ -12,6 +12,7 @@ import {
   System,
   type tsfile,
 } from "./types.ts";
+import type { ActorShutdownOptions } from "./ActorLifecycle.ts";
 import { functions } from "./DefaultActorFunctions.ts";
 import { PostMessage, runFunctions } from "./shared.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
@@ -172,6 +173,20 @@ export class PostMan {
 
     PostMan.addressBook.add(result);
     return createActorRef<T>(result);
+  }
+
+  /** Shuts an actor down through the PostalService (see `PostalService.shutdown`). */
+  static async shutdown(
+    target: ActorId | ActorRef<any>,
+    options?: ActorShutdownOptions,
+  ): Promise<void> {
+    const actorId = resolveActorId(target);
+    await PostMan.PostMessage({
+      target: System,
+      type: "SHUTDOWN_ACTOR",
+      payload: { actorId, options },
+    }, true);
+    PostMan.addressBook.delete(actorId);
   }
 
   static setTopic(topic: string) {

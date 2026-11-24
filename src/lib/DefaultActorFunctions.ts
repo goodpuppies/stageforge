@@ -127,6 +127,28 @@ async function evaluateActorJs(code: string, state: unknown) {
   }
 }
 
+async function runShutdownHook(
+  payload: unknown,
+  closeWorker: boolean,
+): Promise<true> {
+  const InternalPostMan = internalPostMan();
+  LogChannel.log("postman", "Running actor shutdown hook...");
+  await InternalPostMan.functions.__SHUTDOWN__?.(
+    payload,
+    InternalPostMan.state.id,
+  );
+  closeAllTransports();
+  if (closeWorker) {
+    // runFunctions posts the callback response after this function resolves.
+    // Closing on the next task lets that acknowledgement reach the parent first.
+    setTimeout(() => {
+      LogChannel.log("postman", "Actor shutdown complete; closing worker");
+      globalThis.close();
+    }, 0);
+  }
+  return true;
+}
+
 export const functions = {
   //initialize actor
   INIT: (
@@ -174,35 +196,14 @@ export const functions = {
     }
     return await evaluateActorJs(code, InternalPostMan.state);
   },
-  SHUTDOWN: async (payload: unknown) => {
-    const InternalPostMan = internalPostMan();
-    LogChannel.log("postman", "Running actor shutdown hook...");
-    await InternalPostMan.functions.__SHUTDOWN__?.(
-      payload,
-      InternalPostMan.state.id,
-    );
-    closeAllTransports();
-    return true;
-  },
-  SHUTDOWN_AND_CLOSE: async (payload: unknown) => {
-    const InternalPostMan = internalPostMan();
-    LogChannel.log("postman", "Running cooperative actor shutdown hook...");
-    await InternalPostMan.functions.__SHUTDOWN__?.(
-      payload,
-      InternalPostMan.state.id,
-    );
-    closeAllTransports();
-    // runFunctions posts the callback response after this function resolves.
-    // Closing on the next task lets that acknowledgement reach the parent first.
-    setTimeout(() => {
-      LogChannel.log(
-        "postman",
-        "Cooperative actor shutdown complete; closing worker",
-      );
-      globalThis.close();
-    }, 0);
-    return true;
-  },
+  // Internal lifecycle messages. Callers shut actors down with
+  // `postal.shutdown(id)` / `PostMan.shutdown(id)`; these are the wire protocol
+  // underneath (and the only path to a peer reachable just by message).
+  // Native actors (stageforge-actor, petplay_ovrdriver) match these names too.
+  /** Runs `__SHUTDOWN__` and closes transports; the worker stays up. */
+  SHUTDOWN: (payload: unknown) => runShutdownHook(payload, false),
+  /** As SHUTDOWN, then closes the worker once the acknowledgement is sent. */
+  SHUTDOWN_AND_CLOSE: (payload: unknown) => runShutdownHook(payload, true),
   HEALTH: async (payload: unknown) => {
     const InternalPostMan = internalPostMan();
     const base = {
@@ -242,17 +243,6 @@ export const functions = {
       InternalPostMan.state.id,
     );
     return true;
-  },
-  //terminate
-  SHUT: async (payload: unknown) => {
-    const InternalPostMan = internalPostMan();
-    LogChannel.log("postman", "Shutting down...");
-    await InternalPostMan.functions.__SHUTDOWN__?.(
-      payload,
-      InternalPostMan.state.id,
-    );
-    closeAllTransports();
-    globalThis.close();
   },
   // Negotiated transports (see Transport.ts): selection + scoped bidirectional signaling.
   TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),

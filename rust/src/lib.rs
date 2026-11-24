@@ -243,12 +243,15 @@ impl Actor {
                 "name": self.name,
                 "addressBookSize": self.address_book.len(),
             })),
-            "SHUTDOWN" | "__SHUTDOWN__" => {
+            "SHUTDOWN" | "SHUTDOWN_AND_CLOSE" | "__SHUTDOWN__" => {
                 should_exit = true;
-                if let Some(handler) = self.handlers.get_mut(base_type) {
+                // SHUTDOWN_AND_CLOSE is what `postal.shutdown` sends; the hook is
+                // registered as SHUTDOWN either way, and the process exits after both.
+                let hook = if base_type == "SHUTDOWN_AND_CLOSE" { "SHUTDOWN" } else { base_type };
+                if let Some(handler) = self.handlers.get_mut(hook) {
                     let ctx = Context {
                         sender: &msg.address.fm,
-                        msg_type: base_type,
+                        msg_type: hook,
                         handle: &self.handle,
                         address_book: &self.address_book,
                     };

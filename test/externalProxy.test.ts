@@ -74,10 +74,10 @@ Deno.test("external proxies attach, route replies and reattach without initializ
     rejected && first.received.length === 1,
     "reload cannot invoke remote lifecycle",
   );
-  await postal.murder(id);
+  await postal.shutdown(id);
   assert(
     first.detached && first.onmessage === null,
-    "murder detaches local transport",
+    "shutdown detaches local transport",
   );
   assert(
     peer.shutdowns === 0 && peer.initialized === 1 && peer.value === 42,
