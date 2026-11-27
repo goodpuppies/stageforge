@@ -24,12 +24,19 @@ import {
   encodeWebSocketWorkerMessage,
 } from "./webSocketWorkerCodec.ts";
 
+/** Trust tier of a remote carrier connection. */
+export type CarrierTier = "discovery" | "direct";
+
 /** A connection to another process that moves structured messages. */
 export interface Carrier {
   send(data: unknown): void;
   onmessage: ((data: unknown) => void) | null;
   onclose: ((reason?: string) => void) | null;
   close(reason?: string): void;
+  /** Authenticated remote peer identity (e.g. iroh EndpointId), when the carrier provides one. */
+  readonly peer?: string;
+  /** Connection trust tier: relay-only `"discovery"` or upgraded `"direct"` P2P. */
+  readonly tier?: CarrierTier;
 }
 
 /** How this process is reached from others (see `PostalService.registerRemoteCarrier`). */
@@ -40,7 +47,21 @@ export type RemoteCarrierKind = {
   /** Start accepting connections; resolves with the endpoint peers connect to. */
   listen(accept: (carrier: Carrier) => void): Promise<unknown>;
   connect(endpoint: unknown): Promise<Carrier>;
+  /** Optional direct-P2P endpoint (never published on topic servers), revealed only after trust. */
+  directEndpoint?(): Promise<unknown>;
+  /** Allowlist a trusted peer's direct endpoint id. */
+  allowDirect?(peerId: string): void;
+  /** Revoke a peer's direct endpoint id and close its direct connections. */
+  revokeDirect?(peerId: string): void;
+  /** Dial a trusted peer's direct endpoint over the direct P2P carrier. */
+  connectDirect?(endpoint: unknown): Promise<Carrier>;
 };
+
+/** Decides whether an incoming remote message may be delivered to a local actor. */
+export type RemoteMessagePolicy = (
+  message: Message,
+  connection: RemoteConnection,
+) => boolean;
 
 /** Route metadata attached by PostalService when an `ADDCONTACT` message crosses a remote link. */
 export type ContactRouteHint = {
@@ -60,8 +81,16 @@ export interface RemoteHost {
     worker: Worker,
     metadata?: { transport?: string; endpoint?: unknown },
   ): ActorId;
-  detachProxy(actorId: ActorId): boolean;
+  /** Replace an existing external proxy's route (e.g. upgrading from discovery to direct). */
+  replaceProxy?(
+    actorId: ActorId,
+    worker: Worker,
+    metadata?: { transport?: string; endpoint?: unknown },
+  ): ActorId;
+  detachProxy(actorId: ActorId, expectedWorker?: Worker): boolean;
   deliver(message: Message): Promise<void>;
+  /** Optional policy gate for incoming remote messages. */
+  allowRemoteMessage?: RemoteMessagePolicy;
   /** A topic record sent over this connection by the actor it describes. */
   topicRecord(record: TopicRecord, connection: RemoteConnection): void;
   /** Describe how peers can reach `actorId` when sharing it via `ADDCONTACT`. */
@@ -78,7 +107,11 @@ export const TOPIC_RECORD = "TOPICRECORD";
 /** One connection to another process, with the routes to remote actors that use it. */
 export class RemoteConnection {
   readonly closed: Promise<string>;
-  #routes = new Set<ActorId>();
+  readonly peerId: string | null;
+  readonly tier: CarrierTier;
+  #routes = new Map<ActorId, Worker>();
+  /** Outbound callback IDs we sent over this connection, so replies to our own requests pass policy. */
+  #pendingCallbacks = new Set<string>();
   #isClosed = false;
   #resolveClosed!: (reason: string) => void;
 
@@ -88,6 +121,8 @@ export class RemoteConnection {
     readonly kind: string,
     public endpoint: unknown,
   ) {
+    this.peerId = carrier.peer || null;
+    this.tier = carrier.tier ?? "direct";
     this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
     carrier.onclose = (reason) => this.#ended(reason ?? "closed");
     carrier.onmessage = (data) => this.#receive(data as Message);
@@ -98,21 +133,48 @@ export class RemoteConnection {
   }
 
   routes(): ActorId[] {
-    return [...this.#routes];
+    return [...this.#routes.keys()];
   }
 
-  /** Route messages for a remote actor over this connection. No-op if it has a route already. */
-  attach(actorId: ActorId): void {
-    if (this.#isClosed || this.host.hasRoute(actorId)) return;
-    this.host.attachProxy(actorId, new RemoteRoute(this), {
-      transport: this.kind,
-      endpoint: this.endpoint,
-    });
-    this.#routes.add(actorId);
+  /** The route worker registered for `actorId` on this connection, if any. */
+  routeWorker(actorId: ActorId): Worker | undefined {
+    return this.#routes.get(actorId);
+  }
+
+  /** Route messages for a remote actor over this connection. */
+  attach(actorId: ActorId, options?: { replace?: boolean }): void {
+    if (this.#isClosed) return;
+    if (this.#routes.has(actorId)) return;
+    const hasExisting = this.host.hasRoute(actorId);
+    if (hasExisting && !options?.replace) return;
+    const route = new RemoteRoute(this);
+    const metadata = { transport: this.kind, endpoint: this.endpoint };
+    if (hasExisting && this.host.replaceProxy) {
+      this.host.replaceProxy(actorId, route, metadata);
+    } else if (!hasExisting) {
+      this.host.attachProxy(actorId, route, metadata);
+    } else {
+      return;
+    }
+    this.#routes.set(actorId, route);
   }
 
   send(message: Message): void {
     if (this.#isClosed) return;
+    if (typeof message?.type === "string") {
+      const colon = message.type.indexOf(":");
+      if (colon > 0) {
+        const cbId = message.type.slice(colon + 1);
+        if (cbId) {
+          this.#pendingCallbacks.add(cbId);
+          // Cap memory if a remote peer never replies.
+          if (this.#pendingCallbacks.size > 4096) {
+            const oldest = this.#pendingCallbacks.values().next().value;
+            if (oldest !== undefined) this.#pendingCallbacks.delete(oldest);
+          }
+        }
+      }
+    }
     this.carrier.send(message);
   }
 
@@ -134,11 +196,35 @@ export class RemoteConnection {
       from === System
     ) return;
     if (!this.host.isLocal(to)) return;
-    if (!this.host.hasRoute(from)) this.attach(from);
+    if (!this.host.hasRoute(from)) {
+      this.attach(from);
+    } else if (this.tier === "direct" && !this.#routes.has(from)) {
+      // Upgrade an actor previously learned on a discovery link onto this direct connection.
+      this.attach(from, { replace: true });
+    }
     if (message.type === TOPIC_RECORD) {
       const record = message.payload as TopicRecord | null;
       // An actor speaks only for itself.
       if (record?.actorId === from) this.host.topicRecord(record, this);
+      return;
+    }
+    const colon = message.type.indexOf(":");
+    const isExpectedReply = colon > 0 && this.#pendingCallbacks.delete(message.type.slice(colon + 1));
+    if (!isExpectedReply && this.host.allowRemoteMessage && !this.host.allowRemoteMessage(message, this)) {
+      if (colon > 0) {
+        const baseType = message.type.slice(0, colon);
+        this.send({
+          address: { fm: to as ActorId, to: from as ActorId },
+          type: message.type,
+          payload: {
+            __actorError: {
+              message: `remote message "${baseType}" rejected by policy`,
+              type: baseType,
+              event: "policy-rejected",
+            },
+          },
+        });
+      }
       return;
     }
     const rawHints = (message as Message & { _contactRoutes?: ContactRouteHint[] })._contactRoutes;
@@ -148,7 +234,14 @@ export class RemoteConnection {
     ) {
       const clean = { ...message } as Message & { _contactRoutes?: unknown };
       delete clean._contactRoutes;
-      void this.#deliverContact(clean, rawHints);
+      // Only trusted direct connections may trigger eager dials via `_contactRoutes`.
+      if (this.tier === "direct") {
+        void this.#deliverContact(clean, rawHints);
+      } else {
+        void this.host.deliver(clean).catch((error) =>
+          console.error("[stageforge] remote delivery failed:", error)
+        );
+      }
       return;
     }
     void this.host.deliver(message).catch((error) =>
@@ -181,7 +274,7 @@ export class RemoteConnection {
     this.#isClosed = true;
     this.carrier.onmessage = null;
     this.carrier.onclose = null;
-    for (const id of this.#routes) this.host.detachProxy(id);
+    for (const [id, route] of this.#routes) this.host.detachProxy(id, route);
     this.#routes.clear();
     this.#resolveClosed(reason);
   }

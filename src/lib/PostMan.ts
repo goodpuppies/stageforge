@@ -189,13 +189,14 @@ export class PostMan {
     PostMan.addressBook.delete(actorId);
   }
 
-  static setTopic(topic: string) {
+  static setTopic(topic: string, options?: { key?: string }) {
     PostMan.PostMessage({
       target: System,
       type: "TOPICUPDATE",
       payload: {
         delete: false,
         name: topic,
+        ...(options?.key ? { key: options.key } : {}),
       },
     });
     PostMan.state.topics.add(createTopicName(topic));

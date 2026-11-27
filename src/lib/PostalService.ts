@@ -25,7 +25,14 @@ import {
   type TransportOffer,
 } from "./Transport.ts";
 import { StandardizeAddress } from "./utils.ts";
-import { SignalingClient, type TopicRecord } from "./SignalingClient.ts";
+import {
+  isSealedTopicRecord,
+  sealTopicRecord,
+  SignalingClient,
+  type TopicRecord,
+  unsealTopicRecord,
+  type WireTopicRecord,
+} from "./SignalingClient.ts";
 import {
   attachNativeSubprocess,
   type NativeSubprocessOptions,
@@ -34,6 +41,7 @@ import {
   type RemoteCarrierKind,
   RemoteConnection,
   type RemoteHost,
+  type RemoteMessagePolicy,
   TOPIC_RECORD,
 } from "./Remote.ts";
 import type { functions as defaultActorApi } from "./DefaultActorFunctions.ts";
@@ -294,12 +302,63 @@ export class PostalService {
     return actorId;
   }
 
+  /** Replace an existing external proxy's route in place (e.g. discovery → direct upgrade). */
+  replaceProxy(
+    actorId: ActorId,
+    worker: Worker,
+    metadata?: { transport?: string; endpoint?: unknown },
+  ): ActorId {
+    createActorId(actorId);
+    const existing = PostalService.actors.get(actorId);
+    if (!existing) return this.attachProxy(actorId, worker, metadata);
+    if (existing.ownership !== "external") {
+      throw new Error(`Actor is locally owned: ${actorId}`);
+    }
+    worker.onmessage = (event: MessageEvent) => {
+      void this.OnMessage(event.data).catch((error) =>
+        PostalService.onActorWorkerError?.(
+          new ErrorEvent("error", { error, message: String(error) }),
+        )
+      );
+    };
+    worker.onerror = (event) => PostalService.onActorWorkerError?.(event);
+    worker.onmessageerror = () =>
+      PostalService.onActorWorkerError?.(
+        new ErrorEvent("messageerror", {
+          message: `Proxy message error: ${actorId}`,
+        }),
+      );
+    existing.worker = worker;
+    existing.proxyTransport = metadata?.transport;
+    existing.proxyEndpoint = metadata?.endpoint;
+    return actorId;
+  }
+
   /** Remove an external route without sending SHUTDOWN/INIT or changing remote state. */
-  detachProxy(actorId: ActorId): boolean {
+  detachProxy(actorId: ActorId, expectedWorker?: Worker): boolean {
     const actor = PostalService.actors.get(actorId);
     if (!actor) return false;
     if (actor.ownership !== "external") {
       throw new Error(`Actor is locally owned: ${actorId}`);
+    }
+    if (expectedWorker && actor.worker !== expectedWorker) {
+      return false;
+    }
+    // If another open connection (e.g. discovery) still routes this actor, downgrade back to it
+    // instead of stranding the actor when a direct connection is revoked.
+    if (expectedWorker) {
+      for (const conn of this.connections) {
+        if (!conn.isClosed && conn.routes().includes(actorId)) {
+          const fallback = conn.routeWorker(actorId);
+          if (fallback && fallback !== expectedWorker) {
+            this.replaceProxy(actorId, fallback, {
+              transport: conn.kind,
+              endpoint: conn.endpoint,
+            });
+            return false;
+          }
+        }
+      }
     }
     // Permit transport shutdown to reject pending requests through the still-wired route.
     actor.worker.terminate();
@@ -440,7 +499,7 @@ export class PostalService {
     LogChannel.log("initSignalingClient", serverUrl);
     this.signalingClient = new SignalingClient(serverUrl);
     this.signalingClient.onRecord = (record) =>
-      void this.onTopicRecord(record).catch((error) =>
+      void this.onWireTopicRecord(record).catch((error) =>
         LogChannel.log("postalservice", "topic record failed:", error)
       );
     void this.signalingClient.connect();
@@ -456,6 +515,17 @@ export class PostalService {
     }
   }
 
+  private remotePolicy: RemoteMessagePolicy | null = null;
+  private directEndpointPromise: Promise<unknown> | null = null;
+  /** Optional symmetric AES-256-GCM keys (base64url) per topic, used to seal records on the topic server. */
+  private readonly topicKeys = new Map<TopicName, string>();
+
+  /** Install a policy gate for incoming remote actor messages. */
+  setRemotePolicy(policy: RemoteMessagePolicy | null): this {
+    this.remotePolicy = policy;
+    return this;
+  }
+
   /**
    * How this process is reached from others: one carrier per process (an iroh node in
    * PetPlay). Its endpoint goes into public topic records, so it must be `publishable`.
@@ -468,6 +538,7 @@ export class PostalService {
     }
     this.remoteCarrier = kind;
     this.remoteEndpoint = null;
+    this.directEndpointPromise = null;
     return this;
   }
 
@@ -479,6 +550,32 @@ export class PostalService {
     this.signalingClient = null;
     for (const connection of [...this.connections]) connection.close(reason);
     this.dialing.clear();
+    this.directEndpointPromise = null;
+  }
+
+  /** Dial a trusted peer's direct P2P endpoint, reusing an open direct connection if present. */
+  private connectDirectTo(endpoint: unknown): Promise<RemoteConnection> {
+    const kind = this.remoteCarrier;
+    if (!kind?.connectDirect) {
+      return Promise.reject(new Error("remote carrier does not support direct connections"));
+    }
+    const key = `direct:${JSON.stringify(endpoint)}`;
+    const open = [...this.connections].find((c) =>
+      c.tier === "direct" && c.endpoint !== null && JSON.stringify(c.endpoint) === JSON.stringify(endpoint)
+    );
+    if (open) return Promise.resolve(open);
+    let dialing = this.dialing.get(key);
+    if (!dialing) {
+      dialing = kind.connectDirect(endpoint)
+        .then((carrier) =>
+          this.track(
+            new RemoteConnection(this.remoteHost, carrier, kind.kind, endpoint),
+          )
+        )
+        .finally(() => this.dialing.delete(key));
+      this.dialing.set(key, dialing);
+    }
+    return dialing;
   }
 
   remoteConnections(): RemoteConnection[] {
@@ -662,14 +759,41 @@ export class PostalService {
     }
   }
 
+  private async publishTopicRecord(
+    type: TopicRecord["type"],
+    topic: TopicName,
+    actorId: ActorId,
+  ): Promise<void> {
+    if (!this.signalingClient) return;
+    const key = this.topicKeys.get(topic);
+    const record = await this.ownRecord(type, topic, actorId);
+    if (type === "join" && !this.localMembers(topic).includes(actorId)) return;
+    const wire: WireTopicRecord = key ? await sealTopicRecord(record, key) : record;
+    this.signalingClient?.publish(wire);
+  }
+
+  private async onWireTopicRecord(wire: WireTopicRecord): Promise<void> {
+    const topic = createTopicName(wire.topic);
+    const key = this.topicKeys.get(topic);
+    if (isSealedTopicRecord(wire)) {
+      if (!key) return;
+      const unsealed = await unsealTopicRecord(wire, key);
+      if (!unsealed) return;
+      await this.onTopicRecord(unsealed);
+      return;
+    }
+    // Reject plaintext records on topics that require sealing so a malicious topic server cannot
+    // downgrade or inject unauthenticated joins.
+    if (key) return;
+    await this.onTopicRecord(wire);
+  }
+
   /** Publish every local member's join again (see {@link initSignalingClient}). */
   private async reannounce(): Promise<void> {
     if (!this.signalingClient) return;
     for (const topic of PostalService.topicRegistry.keys()) {
       for (const actorId of this.localMembers(topic)) {
-        this.signalingClient.publish(
-          await this.ownRecord("join", topic, actorId),
-        );
+        await this.publishTopicRecord("join", topic, actorId);
       }
     }
   }
@@ -679,11 +803,15 @@ export class PostalService {
     hasRoute: (actorId) => PostalService.actors.has(actorId),
     attachProxy: (actorId, worker, metadata) =>
       this.attachProxy(actorId, worker, metadata),
-    detachProxy: (actorId) =>
+    replaceProxy: (actorId, worker, metadata) =>
+      this.replaceProxy(actorId, worker, metadata),
+    detachProxy: (actorId, expectedWorker) =>
       PostalService.actors.get(actorId)?.ownership === "external"
-        ? this.detachProxy(actorId)
+        ? this.detachProxy(actorId, expectedWorker)
         : false,
     deliver: (message) => this.OnMessage(message),
+    allowRemoteMessage: (message, connection) =>
+      this.remotePolicy ? this.remotePolicy(message, connection) : true,
     topicRecord: (record, connection) =>
       void this.onTopicRecord(record, connection).catch((error) =>
         LogChannel.log("postalservice", "topic record failed:", error)
@@ -770,20 +898,77 @@ export class PostalService {
       await this.shutdown(payload.actorId, payload.options);
       return true;
     },
-    TOPICUPDATE: async (payload: { delete: boolean; name: TopicName }) => {
+    DIRECT_ENDPOINT: async () => {
+      const kind = this.remoteCarrier;
+      if (!kind?.directEndpoint) return null;
+      await this.ownEndpoint();
+      this.directEndpointPromise ??= kind.directEndpoint().catch((error) => {
+        this.directEndpointPromise = null;
+        throw error;
+      });
+      return await this.directEndpointPromise;
+    },
+    ALLOW_DIRECT: (payload: { peerId: string }) => {
+      if (typeof payload?.peerId === "string" && payload.peerId) {
+        this.remoteCarrier?.allowDirect?.(payload.peerId);
+        return true;
+      }
+      return false;
+    },
+    REVOKE_DIRECT: (payload: { peerId: string }) => {
+      if (typeof payload?.peerId !== "string" || !payload.peerId) return false;
+      this.remoteCarrier?.revokeDirect?.(payload.peerId);
+      for (const conn of [...this.connections]) {
+        if (conn.tier === "direct" && conn.peerId === payload.peerId) {
+          conn.close("peer untrusted");
+        }
+      }
+      return true;
+    },
+    CONNECT_DIRECT: async (
+      payload: { endpoint: unknown; actors?: ActorId[] },
+    ) => {
+      await this.ownEndpoint();
+      const connection = await this.connectDirectTo(payload.endpoint);
+      for (const actorId of payload.actors ?? []) {
+        if (typeof actorId === "string" && !this.isLocal(actorId)) {
+          connection.attach(actorId, { replace: true });
+        }
+      }
+      return { peerId: connection.peerId, tier: connection.tier };
+    },
+    REMOTE_PEER_INFO: (payload: { actorId: ActorId }) => {
+      const actorId = payload?.actorId;
+      if (!actorId) return null;
+      // Prefer a direct connection if the actor was upgraded.
+      let found: RemoteConnection | null = null;
+      for (const conn of this.connections) {
+        if (conn.routes().includes(actorId)) {
+          if (conn.tier === "direct") {
+            found = conn;
+            break;
+          }
+          found ??= conn;
+        }
+      }
+      return found ? { peerId: found.peerId, tier: found.tier } : null;
+    },
+    TOPICUPDATE: async (payload: { delete: boolean; name: TopicName; key?: string }) => {
       const topic = payload.name;
       const actorId = PostalService.lastSender as ActorId;
       if (!actorId) throw new Error("Cannot update topic: sender ID unknown");
-      if (payload.delete) this.removeMember(topic, actorId);
-      else this.addMember(topic, actorId);
-      if (this.signalingClient) {
-        this.signalingClient.publish(
-          await this.ownRecord(
-            payload.delete ? "leave" : "join",
-            topic,
-            actorId,
-          ),
-        );
+      if (payload.delete) {
+        this.removeMember(topic, actorId);
+        await this.publishTopicRecord("leave", topic, actorId);
+        if (this.localMembers(topic).length === 0) {
+          this.topicKeys.delete(topic);
+        }
+      } else {
+        if (typeof payload.key === "string" && payload.key) {
+          this.topicKeys.set(topic, payload.key);
+        }
+        this.addMember(topic, actorId);
+        await this.publishTopicRecord("join", topic, actorId);
       }
     },
     ATTACHPROXY: (
