@@ -44,7 +44,7 @@ import {
   type RemoteMessagePolicy,
   TOPIC_RECORD,
 } from "./Remote.ts";
-import type { functions as defaultActorApi } from "./DefaultActorFunctions.ts";
+
 import {
   type ActorInspectInfo,
   type ActorShutdownOptions,
@@ -844,6 +844,19 @@ export class PostalService {
   //#region postalservice core
 
   public functions: GenericActorFunctions = {
+    REGISTER_HOSTED: (payload: { actorId: ActorId }, message: Message) => {
+      const hostActorId = message.address.fm;
+      const host = PostalService.actors.get(hostActorId);
+      if (!host || host.ownership === "external" || host.hostActorId) {
+        throw new Error("Hosted identities require a local worker host");
+      }
+      const actorId = createActorId(payload.actorId);
+      if (PostalService.actors.has(actorId)) throw new Error(`Actor already exists: ${actorId}`);
+      PostalService.actors.set(actorId, {
+        worker: host.worker, hostActorId, createdAt: Date.now(), reloadCount: 0,
+      });
+      return true;
+    },
     CREATE: async (payload: custompayload) => {
       const id = await this.add(
         payload.actorname,
@@ -1130,6 +1143,7 @@ export class PostalService {
 
   async reload(actorId: ActorId): Promise<ActorInspectInfo> {
     const oldActor = PostalService.actors.get(actorId);
+    if (oldActor?.hostActorId) throw new Error(`Reload the host of ${actorId}: ${oldActor.hostActorId}`);
     if (oldActor?.ownership === "external") {
       throw new Error(
         `Cannot reload externally owned actor ${actorId}; detach and reattach its proxy`,
@@ -1141,6 +1155,7 @@ export class PostalService {
       );
     }
     const snapshot = await snapshotActor(this.lifecyclePost, actorId);
+    await this.shutdownHostedChildren(actorId, { reason: "host reload" });
     await shutdownActor(this.lifecyclePost, actorId, "reload");
     oldActor.worker.terminate();
     oldActor.ownerWorker?.terminate();
@@ -1208,6 +1223,15 @@ export class PostalService {
       this.detachProxy(address);
       return;
     }
+    if (actor.hostActorId) {
+      await shutdownActor(this.lifecyclePost, address, options?.reason ?? "shutdown", {
+        closeWorker: false, timeoutMs: options?.timeoutMs, bestEffort: options?.bestEffort,
+      });
+      await this.PostMessage({ target: actor.hostActorId, type: "FORGET_HOSTED", payload: { actorId: address } }, true);
+      PostalService.actors.delete(address);
+      return;
+    }
+    await this.shutdownHostedChildren(address, options);
     const terminate = options?.terminate ?? true;
     await shutdownActor(
       this.lifecyclePost,
@@ -1235,6 +1259,12 @@ export class PostalService {
     if (terminate) {
       actor.ownerWorker?.terminate();
       PostalService.actors.delete(address);
+    }
+  }
+
+  private async shutdownHostedChildren(hostActorId: ActorId, options?: ActorShutdownOptions): Promise<void> {
+    for (const [id, actor] of [...PostalService.actors]) {
+      if (actor.hostActorId === hostActorId) await this.shutdown(id, options);
     }
   }
 

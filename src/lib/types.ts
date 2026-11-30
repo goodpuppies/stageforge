@@ -128,6 +128,8 @@ export type ActorCreateOptions = {
 
 // BaseMessage interface
 export type BaseMessage<K extends MessageType> = {
+  /** Distinguishes replies to self from requests on the same actor route. */
+  reply?: true;
   type: any | CallbackType<any>;
   payload?: unknown;
 };
@@ -168,11 +170,14 @@ type AcFnRet = void | Promise<void> | unknown | Promise<unknown>;
 
 // GenericActorFunctions type
 export type GenericActorFunctions = {
-  readonly [key: string]: (payload: any, ctx?: any) => AcFnRet;
+  /** The second argument is the incoming addressed message, including its sender. */
+  readonly [key: string]: (payload: any, message: Message) => AcFnRet;
 };
 
 // Actor interface to represent an actor in the system
 export interface ActorW {
+  /** Identity sharing the local host actor worker. */
+  hostActorId?: ActorId;
   /** Owned actor behind a local debug proxy route, if different from worker. */
   ownerWorker?: Worker;
   /** Missing means locally owned, for compatibility with existing actor entries. */

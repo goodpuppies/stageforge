@@ -2,6 +2,7 @@ import { LogChannel } from "@mommysgoodpuppy/logchannel";
 import type { ActorId, ActorW, WorkerKind } from "./types.ts";
 
 export type ActorInspectInfo = {
+  hostActorId?: ActorId;
   actorId: ActorId;
   ownership?: "local" | "external";
   proxyTransport?: string;
@@ -51,6 +52,7 @@ export function inspectActors(
 ): ActorInspectInfo[] {
   return [...actors.entries()].map(([actorId, actor]) => ({
     actorId,
+    hostActorId: actor.hostActorId,
     ownership: actor.ownership ?? "local",
     proxyTransport: actor.proxyTransport,
     proxyEndpoint: actor.proxyEndpoint,

@@ -1,4 +1,4 @@
-import { PostMan } from "./PostMan.ts";
+import type { PostMan } from "./PostMan.ts";
 import {
   type ActorId,
   createActorId,
@@ -7,52 +7,9 @@ import {
 } from "./types.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 import { randomUUID } from "./utils.ts";
-import {
-  closeAllTransports,
-  handleTransportCancel,
-  handleTransportOffer,
-  handleTransportSignal,
-  listTransports,
-  setLocalProcessId,
-  type TransportOffer,
-} from "./Transport.ts";
+import { setLocalProcessId, type TransportOffer } from "./Transport.ts";
 
 //default actor functions
-
-function internalPostMan() {
-  return PostMan as unknown as {
-    state: {
-      id: ActorId;
-      name: string;
-      addressBook: Set<ActorId>;
-    };
-    functions: {
-      __INIT__?: (payload: unknown, actorId: ActorId) => void;
-      __SHUTDOWN__?: (
-        payload: unknown,
-        actorId: ActorId,
-      ) => unknown | Promise<unknown>;
-      __HEALTH__?: (
-        payload: unknown,
-        actorId: ActorId,
-      ) => unknown | Promise<unknown>;
-      __SNAPSHOT__?: (
-        payload: unknown,
-        actorId: ActorId,
-      ) => unknown | Promise<unknown>;
-      __RESTORE__?: (
-        payload: unknown,
-        actorId: ActorId,
-      ) => unknown | Promise<unknown>;
-      __HOTPATCHED__?: (
-        payload: { functions: string[] },
-        actorId: ActorId,
-      ) => unknown | Promise<unknown>;
-    };
-    worker: Worker;
-    PostMessage: (...args: unknown[]) => unknown;
-  };
-}
 
 const AsyncFunction = Object.getPrototypeOf(async function () {})
   .constructor as new (
@@ -108,9 +65,9 @@ function inspectEvalResult(result: unknown): string {
   return String(result);
 }
 
-async function evaluateActorJs(code: string, state: unknown) {
+async function evaluateActorJs(code: string, state: unknown, postman: PostMan) {
   const names = ["state", "PostMan", "globalThis"];
-  const values = [state, PostMan, globalThis];
+  const values = [state, postman, globalThis];
   try {
     let evaluator: (...values: unknown[]) => Promise<unknown>;
     try {
@@ -139,17 +96,18 @@ async function evaluateActorJs(code: string, state: unknown) {
 }
 
 async function runShutdownHook(
+  postman: PostMan,
   payload: unknown,
   closeWorker: boolean,
 ): Promise<true> {
-  const InternalPostMan = internalPostMan();
+  const InternalPostMan = postman;
   LogChannel.log("postman", "Running actor shutdown hook...");
   await InternalPostMan.functions.__SHUTDOWN__?.(
     payload,
     InternalPostMan.state.id,
   );
-  closeAllTransports();
-  if (closeWorker) {
+  postman.transports.dispose();
+  if (closeWorker && !postman.hosted) {
     // runFunctions posts the callback response after this function resolves.
     // Closing on the next task lets that acknowledgement reach the parent first.
     setTimeout(() => {
@@ -160,170 +118,198 @@ async function runShutdownHook(
   return true;
 }
 
-export const functions = {
-  //initialize actor
-  INIT: (
-    payload: {
-      callbackKey: string;
-      originalPayload: string | null;
-      actorId?: ActorId;
-      processId?: string;
-    } | null,
-  ) => {
-    if (
-      typeof Deno === "undefined" && typeof payload?.processId === "string" &&
-      payload.processId
-    ) {
-      setLocalProcessId(payload.processId);
-    }
-    const InternalPostMan = internalPostMan();
-    const rawId = payload?.actorId ??
-      `${InternalPostMan.state?.name}@${randomUUID()}`;
-    InternalPostMan.state.id = createActorId(rawId);
-    const callbackKey = payload?.callbackKey || "";
-    InternalPostMan.PostMessage({
-      address: { fm: InternalPostMan.state.id, to: System },
-      type: "LOADED",
+export function createDefaultActorFunctions(postman: PostMan) {
+  return {
+    FORGET_HOSTED: (
+      payload: { actorId: ActorId },
+      message: import("./types.ts").Message,
+    ) => {
+      if (message.address.fm !== System) {
+        throw new Error("FORGET_HOSTED is local hub only");
+      }
+      return postman.forgetHosted(payload.actorId);
+    },
+    //initialize actor
+    INIT: (
       payload: {
+        callbackKey: string;
+        originalPayload: string | null;
+        actorId?: ActorId;
+        processId?: string;
+      } | null,
+    ) => {
+      if (
+        typeof Deno === "undefined" && typeof payload?.processId === "string" &&
+        payload.processId
+      ) {
+        setLocalProcessId(payload.processId);
+      }
+      const InternalPostMan = postman;
+      const rawId = payload?.actorId ??
+        `${InternalPostMan.state?.name}@${randomUUID()}`;
+      InternalPostMan.state.id = createActorId(rawId);
+      const callbackKey = payload?.callbackKey || "";
+      InternalPostMan.PostMessage({
+        target: System,
+        type: "LOADED",
+        payload: {
+          actorId: InternalPostMan.state.id,
+          callbackKey,
+        },
+      });
+      InternalPostMan.functions.__INIT__?.(
+        payload?.originalPayload || null,
+        InternalPostMan.state.id,
+      );
+      LogChannel.log(
+        "postmanCreate",
+        `initialized ${InternalPostMan.state.id} actor with args:`,
+        payload?.originalPayload || null,
+      );
+    },
+    EVALJS: async (payload: { code?: string } | null) => {
+      const InternalPostMan = postman;
+      const code = payload?.code;
+      if (typeof code !== "string" || code.trim().length === 0) {
+        return {
+          ok: false,
+          error: "EVALJS requires a non-empty `code` string",
+        };
+      }
+      return await evaluateActorJs(code, InternalPostMan.state, postman);
+    },
+    // Internal lifecycle messages. Callers shut actors down with
+    // `postal.shutdown(id)` / `PostMan.shutdown(id)`; these are the wire protocol
+    // underneath (and the only path to a peer reachable just by message).
+    // Native actors (stageforge-actor, petplay_ovrdriver) match these names too.
+    /** Runs `__SHUTDOWN__` and closes transports; the worker stays up. */
+    SHUTDOWN: (payload: unknown) => runShutdownHook(postman, payload, false),
+    /** As SHUTDOWN, then closes the worker once the acknowledgement is sent. */
+    SHUTDOWN_AND_CLOSE: (payload: unknown) =>
+      runShutdownHook(postman, payload, true),
+    HEALTH: async (payload: unknown) => {
+      const InternalPostMan = postman;
+      const base = {
+        ok: true,
         actorId: InternalPostMan.state.id,
-        callbackKey,
-      },
-    });
-    InternalPostMan.functions.__INIT__?.(
-      payload?.originalPayload || null,
-      InternalPostMan.state.id,
-    );
-    LogChannel.log(
-      "postmanCreate",
-      `initialized ${InternalPostMan.state.id} actor with args:`,
-      payload?.originalPayload || null,
-    );
-  },
-  EVALJS: async (payload: { code?: string } | null) => {
-    const InternalPostMan = internalPostMan();
-    const code = payload?.code;
-    if (typeof code !== "string" || code.trim().length === 0) {
-      return { ok: false, error: "EVALJS requires a non-empty `code` string" };
-    }
-    return await evaluateActorJs(code, InternalPostMan.state);
-  },
-  // Internal lifecycle messages. Callers shut actors down with
-  // `postal.shutdown(id)` / `PostMan.shutdown(id)`; these are the wire protocol
-  // underneath (and the only path to a peer reachable just by message).
-  // Native actors (stageforge-actor, petplay_ovrdriver) match these names too.
-  /** Runs `__SHUTDOWN__` and closes transports; the worker stays up. */
-  SHUTDOWN: (payload: unknown) => runShutdownHook(payload, false),
-  /** As SHUTDOWN, then closes the worker once the acknowledgement is sent. */
-  SHUTDOWN_AND_CLOSE: (payload: unknown) => runShutdownHook(payload, true),
-  HEALTH: async (payload: unknown) => {
-    const InternalPostMan = internalPostMan();
-    const base = {
-      ok: true,
-      actorId: InternalPostMan.state.id,
-      name: InternalPostMan.state.name,
-      addressBookSize: InternalPostMan.state.addressBook.size,
-    };
-    try {
-      const details = await InternalPostMan.functions.__HEALTH__?.(
+        name: InternalPostMan.state.name,
+        addressBookSize: InternalPostMan.state.addressBook.size,
+      };
+      try {
+        const details = await InternalPostMan.functions.__HEALTH__?.(
+          payload,
+          InternalPostMan.state.id,
+        );
+        return {
+          ...base,
+          details: details ?? null,
+        };
+      } catch (error) {
+        return {
+          ...base,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    /** For hot reload: which lifecycle hooks this actor defines. */
+    HOTINFO: () => {
+      const InternalPostMan = postman;
+      return {
+        snapshot: typeof InternalPostMan.functions.__SNAPSHOT__ === "function",
+        restore: typeof InternalPostMan.functions.__RESTORE__ === "function",
+      };
+    },
+    /**
+     * For hot reload: patch changed modules into this worker in place (`HotPatch.ts`). Then
+     * `__HOTPATCHED__`, if defined, runs (for example to re-render with the new code).
+     */
+    HOTPATCH: async (
+      payload: { modules: import("./HotPatch.ts").PatchModule[] },
+    ) => {
+      const { applyPatches } = await import("./HotPatch.ts");
+      const result = await applyPatches(payload?.modules ?? []);
+      if (result.status === "patched") {
+        const InternalPostMan = postman;
+        try {
+          await InternalPostMan.functions.__HOTPATCHED__?.(
+            { functions: result.functions ?? [] },
+            InternalPostMan.state.id,
+          );
+        } catch (error) {
+          LogChannel.log("postalservice", `__HOTPATCHED__ failed: ${error}`);
+        }
+      }
+      return result;
+    },
+    SNAPSHOT: async (payload: unknown) => {
+      const InternalPostMan = postman;
+      return await InternalPostMan.functions.__SNAPSHOT__?.(
+        payload,
+        InternalPostMan.state.id,
+      ) ?? null;
+    },
+    RESTORE: async (payload: unknown) => {
+      const InternalPostMan = postman;
+      await InternalPostMan.functions.__RESTORE__?.(
         payload,
         InternalPostMan.state.id,
       );
-      return {
-        ...base,
-        details: details ?? null,
-      };
-    } catch (error) {
-      return {
-        ...base,
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  },
-  /** For hot reload: which lifecycle hooks this actor defines. */
-  HOTINFO: () => {
-    const InternalPostMan = internalPostMan();
-    return {
-      snapshot: typeof InternalPostMan.functions.__SNAPSHOT__ === "function",
-      restore: typeof InternalPostMan.functions.__RESTORE__ === "function",
-    };
-  },
-  /**
-   * For hot reload: patch changed modules into this worker in place (`HotPatch.ts`). Then
-   * `__HOTPATCHED__`, if defined, runs (for example to re-render with the new code).
-   */
-  HOTPATCH: async (
-    payload: { modules: import("./HotPatch.ts").PatchModule[] },
-  ) => {
-    const { applyPatches } = await import("./HotPatch.ts");
-    const result = await applyPatches(payload?.modules ?? []);
-    if (result.status === "patched") {
-      const InternalPostMan = internalPostMan();
-      try {
-        await InternalPostMan.functions.__HOTPATCHED__?.(
-          { functions: result.functions ?? [] },
-          InternalPostMan.state.id,
-        );
-      } catch (error) {
-        LogChannel.log("postalservice", `__HOTPATCHED__ failed: ${error}`);
+      return true;
+    },
+    // Negotiated transports (see Transport.ts): selection + scoped bidirectional signaling.
+    TRANSPORTOFFER: (
+      payload: TransportOffer,
+      message: import("./types.ts").Message,
+    ) => postman.transports.handleOffer(payload, message.address.fm),
+    TRANSPORTSIGNAL: (
+      payload: { id: string; data: unknown },
+      message: import("./types.ts").Message,
+    ) => postman.transports.handleSignal(payload, message.address.fm),
+    TRANSPORTCANCEL: (
+      payload: { id: string; reason?: string },
+      message: import("./types.ts").Message,
+    ) => postman.transports.handleCancel(payload, message.address.fm),
+    TRANSPORTS: (_payload: null) => postman.transports.list(),
+    ADDCONTACT: (payload: ActorId | ActorId[]) => {
+      const InternalPostMan = postman;
+      const ids = Array.isArray(payload) ? payload : [payload];
+      for (const id of ids) {
+        if (typeof id === "string" && id) {
+          InternalPostMan.state.addressBook.add(id);
+        }
       }
-    }
-    return result;
-  },
-  SNAPSHOT: async (payload: unknown) => {
-    const InternalPostMan = internalPostMan();
-    return await InternalPostMan.functions.__SNAPSHOT__?.(
-      payload,
-      InternalPostMan.state.id,
-    ) ?? null;
-  },
-  RESTORE: async (payload: unknown) => {
-    const InternalPostMan = internalPostMan();
-    await InternalPostMan.functions.__RESTORE__?.(
-      payload,
-      InternalPostMan.state.id,
-    );
-    return true;
-  },
-  // Negotiated transports (see Transport.ts): selection + scoped bidirectional signaling.
-  TRANSPORTOFFER: (payload: TransportOffer) => handleTransportOffer(payload),
-  TRANSPORTSIGNAL: (payload: { id: string; data: unknown }) =>
-    handleTransportSignal(payload),
-  TRANSPORTCANCEL: (payload: { id: string; reason?: string }) =>
-    handleTransportCancel(payload),
-  TRANSPORTS: (_payload: null) => listTransports(),
-  ADDCONTACT: (payload: ActorId | ActorId[]) => {
-    const InternalPostMan = internalPostMan();
-    const ids = Array.isArray(payload) ? payload : [payload];
-    for (const id of ids) {
-      if (typeof id === "string" && id) {
-        InternalPostMan.state.addressBook.add(id);
+      LogChannel.log(
+        "postmanNetwork",
+        "contact added to addressbook",
+        InternalPostMan.state.addressBook,
+        "inside",
+        InternalPostMan.state.id,
+      );
+      return true;
+    },
+    REMOVECONTACT: (payload: ActorId | ActorId[]) => {
+      const InternalPostMan = postman;
+      const ids = Array.isArray(payload) ? payload : [payload];
+      for (const id of ids) {
+        if (typeof id === "string" && id) {
+          InternalPostMan.state.addressBook.delete(id);
+        }
       }
-    }
-    LogChannel.log(
-      "postmanNetwork",
-      "contact added to addressbook",
-      InternalPostMan.state.addressBook,
-      "inside",
-      InternalPostMan.state.id,
-    );
-    return true;
-  },
-  REMOVECONTACT: (payload: ActorId | ActorId[]) => {
-    const InternalPostMan = internalPostMan();
-    const ids = Array.isArray(payload) ? payload : [payload];
-    for (const id of ids) {
-      if (typeof id === "string" && id) {
-        InternalPostMan.state.addressBook.delete(id);
-      }
-    }
-    LogChannel.log(
-      "postmanNetwork",
-      "contact DEL, removed from addressbook",
-      InternalPostMan.state.addressBook,
-      "inside",
-      InternalPostMan.state.id,
-    );
-    return true;
-  },
-} as const;
+      LogChannel.log(
+        "postmanNetwork",
+        "contact DEL, removed from addressbook",
+        InternalPostMan.state.addressBook,
+        "inside",
+        InternalPostMan.state.id,
+      );
+      return true;
+    },
+  } as const;
+}
+
+function hostedTransportUnavailable(): never {
+  throw new Error(
+    "Negotiated transports for hosted actors are not implemented yet",
+  );
+}

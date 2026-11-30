@@ -4,8 +4,10 @@ import {
   ActorIdValue,
   type ActorRef,
   type BaseState,
+  createActorId,
   createTopicName,
   type GenericActorFunctions,
+  type Message,
   type MessageFrom,
   resolveActorId,
   type ReturnFrom,
@@ -13,12 +15,20 @@ import {
   type tsfile,
 } from "./types.ts";
 import type { ActorShutdownOptions } from "./ActorLifecycle.ts";
-import { functions } from "./DefaultActorFunctions.ts";
+import { createDefaultActorFunctions } from "./DefaultActorFunctions.ts";
 import { PostMessage, runFunctions } from "./shared.ts";
+import {
+  defaultTransportScope,
+  postManTransportScope,
+  type TransportScope,
+} from "./Transport.ts";
 import { LogChannel } from "@mommysgoodpuppy/logchannel";
 
-export function createActorRef<T extends GenericActorFunctions = GenericActorFunctions>(
+export function createActorRef<
+  T extends GenericActorFunctions = GenericActorFunctions,
+>(
   actorId: ActorId,
+  sender?: PostMan,
 ): ActorRef<T> {
   const ref = {
     [ActorIdValue]: actorId,
@@ -56,7 +66,7 @@ export function createActorRef<T extends GenericActorFunctions = GenericActorFun
         return typeof value === "function" ? value.bind(actorId) : value;
       }
       return (payload: unknown = null) =>
-        PostMan.PostMessage({
+        (sender ?? PostMan.defaultInstance).PostMessage({
           target: actorId,
           type: prop,
           payload,
@@ -69,43 +79,155 @@ export function createActorRef<T extends GenericActorFunctions = GenericActorFun
 export const createActorClient = createActorRef;
 
 export class PostMan {
-  private static addressBook: Set<ActorId>;
-  private static functions = functions as GenericActorFunctions;
+  private static primary: PostMan | undefined;
+  private static instances = new Map<ActorId, PostMan>();
   static worker: Worker = self as unknown as Worker;
-  private static state: BaseState;
-  /** Sender `ActorId` (or `System`) of the message currently being dispatched. */
-  public static sender?: ActorId;
+
+  static get defaultInstance(): PostMan {
+    if (!this.primary) throw new Error("No default PostMan in this worker");
+    return this.primary;
+  }
+  // Compatibility for integrations that inspect the default actor identity.
+  static get state(): BaseState {
+    return this.defaultInstance.state;
+  }
+
+  readonly state: BaseState;
+  readonly functions: Record<string, (...args: any[]) => any>;
+  readonly hosted: boolean;
+  readonly transports: TransportScope;
+  readonly ready: Promise<void>;
+  private disposed = false;
+  private initializing = false;
+  private readonly outgoing = {
+    postMessage: (message: Message, transfer: Transferable[] = []) => {
+      const local = PostMan.instances.get(message.address.to as ActorId);
+      if (!local) {
+        PostMan.worker.postMessage(message, transfer);
+        return;
+      }
+      // Same-worker actors still use asynchronous, structured-clone message semantics.
+      // In particular, a MessagePort must not make an unnecessary round trip over IPC.
+      const cloned = structuredClone(message, { transfer });
+      queueMicrotask(() => {
+        void local.dispatch(cloned).catch((error) => {
+          console.error(
+            `[stageforge] local dispatch error in ${local.state.name}:`,
+            error,
+          );
+        });
+      });
+    },
+  } as Worker;
+  get worker(): Worker {
+    return this.outgoing;
+  }
+  get id(): ActorId {
+    return this.state.id;
+  }
 
   constructor(
     actorState: Record<string, any> & BaseState,
-    functions: GenericActorFunctions,
+    handlers: GenericActorFunctions,
   ) {
-    PostMan.state = actorState;
-    PostMan.state.name = actorState.name;
-    PostMan.addressBook = actorState.addressBook;
-    PostMan.functions = { ...PostMan.functions, ...functions };
-    LogChannel.log("actorroute", {
-      event: "postman-construct",
-      actorName: actorState.name,
-      availableFunctions: Object.keys(PostMan.functions),
-    });
-
-    // Set up message handler
-    PostMan.worker.onmessage = (event: MessageEvent) => {
-      PostMan.sender = (event.data as { address?: { fm?: ActorId } })?.address?.fm;
-      // runFunctions already reports dispatch failures to the caller; this is the
-      // last net so a rejection can never surface as an unhandled worker error.
-      void runFunctions(event.data, PostMan.functions, PostMan).catch(
-        (error: unknown) => {
+    this.state = actorState;
+    this.hosted = !!PostMan.primary;
+    this.transports = this.hosted
+      ? postManTransportScope(this)
+      : defaultTransportScope();
+    this.functions = { ...createDefaultActorFunctions(this), ...handlers };
+    if (!this.hosted) {
+      PostMan.primary = this;
+      PostMan.worker.onmessage = (event: MessageEvent<Message>) => {
+        const message = event.data;
+        const actor = message.type.split(":")[0] === "INIT" &&
+            message.address.to === "WORKER"
+          ? PostMan.primary
+          : PostMan.instances.get(message.address.to as ActorId);
+        if (!actor) {
           console.error(
-            `[stageforge] unhandled dispatch error in ${actorState.name}:`,
+            `[stageforge] no hosted route for ${message.address.to}`,
+          );
+          return;
+        }
+        void actor.dispatch(message).catch((error) => {
+          console.error(
+            `[stageforge] unhandled dispatch error in ${actor.state.name}:`,
             error,
           );
-        },
+        });
+      };
+      this.ready = this.initialized;
+    } else {
+      this.state.id = createActorId(
+        `${this.state.name}@${crypto.randomUUID()}`,
       );
-    };
-
+      PostMan.instances.set(this.id, this);
+      this.ready = this.registerHosted();
+    }
     PostMan.installWorkerErrorGuards(actorState.name);
+  }
+
+  private async registerHosted(): Promise<void> {
+    let registered = false;
+    try {
+      const host = PostMan.defaultInstance;
+      // Wait for the primary INIT before publishing an additional identity.
+      await host.initialized;
+      await host.PostMessage({
+        target: System,
+        type: "REGISTER_HOSTED",
+        payload: { actorId: this.id },
+      }, true);
+      registered = true;
+      await this.functions.__INIT__?.(null, this.id);
+    } catch (error) {
+      if (registered) {
+        await PostMan.defaultInstance.shutdown(this.id, { bestEffort: true })
+          .catch(() => {});
+      }
+      PostMan.instances.delete(this.id);
+      this.disposed = true;
+      throw error;
+    }
+  }
+
+  private resolveInitialized!: () => void;
+  private readonly initialized = new Promise<void>((resolve) =>
+    this.resolveInitialized = resolve
+  );
+
+  private async dispatch(message: Message): Promise<void> {
+    if (this.disposed) return;
+    const init = message.type.split(":")[0] === "INIT";
+    if (init) {
+      if (this.hosted || this.initializing) {
+        throw new Error("Actor is already initialized");
+      }
+      this.initializing = true;
+    }
+    await runFunctions(message, this.functions, this);
+    if (init) {
+      PostMan.instances.set(this.id, this);
+      this.resolveInitialized();
+    }
+  }
+
+  /** Dispose this identity through the hub; hosted identities never terminate their worker. */
+  async dispose(options?: ActorShutdownOptions): Promise<void> {
+    if (this.disposed) return;
+    await this.ready;
+    // The acknowledgement must return to an identity that survives disposal.
+    await PostMan.defaultInstance.shutdown(this.id, options);
+  }
+
+  /** @internal Called by the hub after a hosted identity has shut down. */
+  forgetHosted(actorId: ActorId): boolean {
+    const actor = PostMan.instances.get(actorId);
+    if (!actor?.hosted) return false;
+    actor.disposed = true;
+    PostMan.instances.delete(actorId);
+    return true;
   }
 
   /**
@@ -141,7 +263,7 @@ export class PostMan {
     });
   }
 
-  static async create<T extends GenericActorFunctions = GenericActorFunctions>(
+  async create<T extends GenericActorFunctions = GenericActorFunctions>(
     actorname: tsfile | URL,
     base?: tsfile | URL,
     options?: ActorCreateOptions,
@@ -157,40 +279,43 @@ export class PostMan {
       ...(base ? { base } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
     };
-    const result = await PostMan.PostMessage({
+    const result = await this.PostMessage({
       target: System,
       type: "CREATE",
       payload: payload,
     }, true) as ActorId;
     LogChannel.log("actorroute", {
       event: "postman-create-result",
-      requester: PostMan.state.id,
+      requester: this.state.id,
       actorname,
       base,
       worker: options?.worker,
       result,
     });
 
-    PostMan.addressBook.add(result);
-    return createActorRef<T>(result);
+    this.state.addressBook.add(result);
+    return createActorRef<T>(result, this);
   }
 
   /** Shuts an actor down through the PostalService (see `PostalService.shutdown`). */
-  static async shutdown(
+  async shutdown(
     target: ActorId | ActorRef<any>,
     options?: ActorShutdownOptions,
   ): Promise<void> {
     const actorId = resolveActorId(target);
-    await PostMan.PostMessage({
+    if (this.hosted && actorId === this.id) {
+      return await PostMan.defaultInstance.shutdown(actorId, options);
+    }
+    await this.PostMessage({
       target: System,
       type: "SHUTDOWN_ACTOR",
       payload: { actorId, options },
     }, true);
-    PostMan.addressBook.delete(actorId);
+    this.state.addressBook.delete(actorId);
   }
 
-  static setTopic(topic: string, options?: { key?: string }) {
-    PostMan.PostMessage({
+  setTopic(topic: string, options?: { key?: string }) {
+    this.PostMessage({
       target: System,
       type: "TOPICUPDATE",
       payload: {
@@ -199,10 +324,10 @@ export class PostMan {
         ...(options?.key ? { key: options.key } : {}),
       },
     });
-    PostMan.state.topics.add(createTopicName(topic));
+    this.state.topics.add(createTopicName(topic));
   }
-  static delTopic(topic: string) {
-    PostMan.PostMessage({
+  delTopic(topic: string) {
+    this.PostMessage({
       target: System,
       type: "TOPICUPDATE",
       payload: {
@@ -210,26 +335,27 @@ export class PostMan {
         name: topic,
       },
     });
-    PostMan.state.topics.delete(createTopicName(topic));
+    this.state.topics.delete(createTopicName(topic));
   }
 
   /** Wrap any known `ActorId` in a typed `ActorRef<T>` proxy (supports `.ADDCONTACT`, etc.). */
-  static client<T extends GenericActorFunctions = GenericActorFunctions>(
+  client<T extends GenericActorFunctions = GenericActorFunctions>(
     actorId: ActorId,
   ): ActorRef<T> {
-    return createActorRef<T>(resolveActorId(actorId));
+    return createActorRef<T>(resolveActorId(actorId), this);
   }
 
-  static PostMessage<
+  PostMessage<
     T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb: true): Promise<ReturnFrom<T, typeof message>>;
-  static PostMessage<
+  PostMessage<
     T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb?: false | undefined): void;
   // Implementation
-  static PostMessage<
+  PostMessage<
     T extends Record<string, (payload: any, ctx?: any) => any>,
   >(message: MessageFrom<T>, cb?: boolean): any {
+    if (this.disposed) throw new Error(`Actor ${this.id} is disposed`);
     if ("target" in message) {
       const target = message.target;
       message = {
@@ -240,11 +366,50 @@ export class PostMan {
       };
       LogChannel.log("actorroute", {
         event: "postman-resolve-target",
-        actor: PostMan.state?.id,
+        actor: this.state?.id,
         type: message.type,
         resolvedTarget: message.target,
       });
     }
     return PostMessage(message as any, cb, this);
+  }
+  static create<T extends GenericActorFunctions = GenericActorFunctions>(
+    actorname: tsfile | URL,
+    base?: tsfile | URL,
+    options?: ActorCreateOptions,
+  ): Promise<ActorRef<T>> {
+    return this.defaultInstance.create<T>(actorname, base, options);
+  }
+  static shutdown(
+    target: ActorId | ActorRef<any>,
+    options?: ActorShutdownOptions,
+  ): Promise<void> {
+    return this.defaultInstance.shutdown(target, options);
+  }
+  static setTopic(topic: string, options?: { key?: string }) {
+    this.defaultInstance.setTopic(topic, options);
+  }
+  static delTopic(topic: string) {
+    this.defaultInstance.delTopic(topic);
+  }
+  static client<T extends GenericActorFunctions = GenericActorFunctions>(
+    actorId: ActorId,
+  ): ActorRef<T> {
+    return this.defaultInstance.client<T>(actorId);
+  }
+  static PostMessage<
+    T extends Record<string, (payload: any, ctx?: any) => any>,
+  >(
+    message: MessageFrom<T>,
+    cb: true,
+  ): Promise<ReturnFrom<T, typeof message>>;
+  static PostMessage<
+    T extends Record<string, (payload: any, ctx?: any) => any>,
+  >(
+    message: MessageFrom<T>,
+    cb?: false | undefined,
+  ): void;
+  static PostMessage(message: any, cb?: boolean): any {
+    return this.defaultInstance.PostMessage(message, cb as true);
   }
 }

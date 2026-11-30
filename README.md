@@ -3,6 +3,62 @@
 
 Actor routing, lifecycle and Worker-compatible transports.
 
+## PostMan instances in one worker
+
+The first `new PostMan(state, handlers)` in a worker is its primary actor. Existing static
+`PostMan.PostMessage`, `create`, `client`, `shutdown`, `setTopic` and `delTopic` calls still use
+that primary actor. The same methods are available on each instance, bound to its own identity.
+Handlers receive `(payload, message)`; `message.address.fm` is the sender even across awaits.
+
+Construct another PostMan in the same worker to host an independently addressable actor whose
+handlers can close over local objects:
+
+```ts
+const display: PostMan = new PostMan(actorState({ name: "display" }), {
+  DESCRIBE: () => model.snapshot(),
+  MOVE: (pose, message) => model.move(message.address.fm, pose),
+});
+await display.ready;
+// Advertise display.id to peers using the application's existing discovery mechanism.
+// Instance clients send as this display, including in asynchronous callbacks.
+const viewer = display.client<ViewerApi>(viewerId);
+await viewer.UPDATED(model.snapshot());
+// Runs the display's shutdown hook and removes its route; the host worker stays alive.
+await display.dispose();
+```
+
+Each instance owns its state, handlers and actor identity. All instances share the worker's
+execution and failure boundary, and incoming calls can overlap while awaiting: there is no
+serialized mailbox. `ready` waits for primary initialization or hosted registration and its
+`__INIT__` hook, respectively. Wait for it before advertising a hosted ID. Hosted initialization
+failure removes the route. A hosted actor appears in inspection with `hostActorId`; shutting down
+or reloading its host removes its hosted actors first. Hosted actors cannot independently reload
+the shared worker; reload their host instead. A host reload must recreate and advertise its
+hosted actors, whose IDs are new.
+
+Each PostMan owns a transport scope, including kinds, acceptors, signaling and open connections:
+
+```ts
+display.transports.registerKind(webSocketTransport());
+display.transports.accept("display.input", transport => {
+  messages(transport).onmessage = input => model.input(input);
+});
+const transport = await display.transports.open(viewerId, { purpose: "display.input" });
+const active = display.transports.list();
+```
+
+Hosted scopes start with the built-in `messageport` kind; register any additional kinds on each
+instance that needs them. Identical purpose names on different actors are independent. Static
+`Transport.accept/open`, `registerTransportKind` and `listTransports` still use the primary actor
+(or System on the hub). Disposing an actor closes its own connections and cancels its pending
+negotiations, without affecting its host or siblings. Connections that finish setup after
+cancellation are closed instead of being delivered. Actor-to-actor signaling retains each
+instance's identity; inbound offers, signals and cancellations are checked against the sender.
+
+Same-worker actor messages are dispatched locally, asynchronously and with structured cloning.
+This also allows hosted actors inside one IPC worker to exchange MessagePorts without trying to
+transfer them through the hub's cross-process connection.
+
 ## Externally owned actors and proxy routes
 
 Use `postal.attachProxy(existingActorId, workerTransport, metadata?)` to import an actor that

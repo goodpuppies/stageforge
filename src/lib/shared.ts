@@ -15,7 +15,10 @@ function isMessagePort(value: unknown): value is MessagePort {
 }
 
 // Map to store callbacks by UUID
-const callbackMap = new Map<string, Signal<unknown>>();
+const callbackMap = new Map<
+  string,
+  { signal: Signal<unknown>; owner: string; peer: string }
+>();
 
 /** Shape `runFunctions` replies with when a handler throws or is missing. */
 type ActorDispatchError = {
@@ -39,11 +42,14 @@ export async function runFunctions(
   const callbackId = parts.length > 1 ? parts[1] : undefined;
 
   // Check if this is a callback response
-  if (callbackId && callbackMap.has(callbackId)) {
+  const pending = callbackId ? callbackMap.get(callbackId) : undefined;
+  if (
+    pending && pending.owner === message.address.to &&
+    (pending.owner !== pending.peer || message.reply === true)
+  ) {
     // This is a callback response, trigger the stored callback
-    const callback = callbackMap.get(callbackId);
-    callback?.trigger(message.payload);
-    callbackMap.delete(callbackId); // Clean up after use
+    pending.signal.trigger(message.payload);
+    callbackMap.delete(callbackId!); // Clean up after use
     return;
   }
 
@@ -72,6 +78,7 @@ export async function runFunctions(
       ctx.PostMessage({
         target: message.address.fm,
         type: `${baseType}:${callbackId}`,
+        reply: true,
         payload: { __actorError: { ...detail, type: baseType, event } },
       });
     }
@@ -94,7 +101,7 @@ export async function runFunctions(
   // Execute
   let ret: unknown;
   try {
-    ret = await functions[baseType]?.(message.payload);
+    ret = await functions[baseType]?.(message.payload, message);
   } catch (error) {
     message.type = originalType;
     failDispatch("handler-failed", error);
@@ -111,6 +118,7 @@ export async function runFunctions(
       ctx.PostMessage({
         target: message.address.fm,
         type: responseType,
+        reply: true,
         payload: ret,
       });
     } catch (error) {
@@ -184,7 +192,9 @@ export async function PostMessage(
   // A MessagePort cannot be cloned, so a hub relaying this message must transfer it again.
   // Keep the ports in the message's own `transfer` field, where the relay looks for them.
   if (ctx?.worker && transfer?.some(isMessagePort)) {
-    (message as { transfer?: Transferable[] }).transfer = transfer.filter(isMessagePort);
+    (message as { transfer?: Transferable[] }).transfer = transfer.filter(
+      isMessagePort,
+    );
   }
 
   if (cb) {
@@ -195,7 +205,11 @@ export async function PostMessage(
     const messageCallback = new Signal<unknown>();
 
     // Store the callback in the map with the UUID as key
-    callbackMap.set(callbackId, messageCallback);
+    callbackMap.set(callbackId, {
+      signal: messageCallback,
+      owner: message.address.fm,
+      peer: message.address.to as string,
+    });
 
     // Modify the message type to include the UUID
     if ("type" in message) {
@@ -221,7 +235,9 @@ export async function PostMessage(
         ?.__actorError;
       if (failure != null) {
         const error = new Error(
-          `${message.address.to} failed handling "${failure.type ?? "message"}": ${failure.message}`,
+          `${message.address.to} failed handling "${
+            failure.type ?? "message"
+          }": ${failure.message}`,
         );
         if (failure.stack) error.stack = failure.stack;
         throw error;
