@@ -310,6 +310,8 @@ async function shape(
     if (key === "start" || key === "end" || key === "loc" || key === "range") {
       return undefined;
     }
+    // A BigInt literal (`0n`) parses to a bigint value, which JSON cannot hold.
+    if (typeof value === "bigint") return `${value}n`;
     if (
       value && typeof value === "object" &&
       FUNCTIONS.has((value as AstNode).type)
