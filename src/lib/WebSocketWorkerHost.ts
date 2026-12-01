@@ -13,6 +13,15 @@ function argument(name: string): string {
   return value;
 }
 
+// Ctrl-C in a terminal signals the whole foreground process group. The parent owns this child's
+// teardown (it shuts the actor down, then closes the socket, and `onclose` exits), so the child
+// ignores the terminal's SIGINT instead of dying before the parent can shut it down in order.
+try {
+  Deno.addSignalListener("SIGINT", () => {});
+} catch {
+  // Not every platform delivers SIGINT to child processes this way.
+}
+
 const socketUrl = argument("socket");
 const scriptUrl = argument("script");
 const workerName = argument("name");
