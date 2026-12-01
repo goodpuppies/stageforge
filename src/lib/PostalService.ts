@@ -1058,7 +1058,7 @@ export class PostalService {
         }),
       );
 
-    const callbackKey = Symbol("actor-creation");
+    const callbackKey = Symbol(`actor-creation:${crypto.randomUUID()}`);
     const actorSignal = new Signal<ActorId>();
     this.callbackMap.set(callbackKey, actorSignal);
 
