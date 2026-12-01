@@ -1256,8 +1256,10 @@ export class PostalService {
         ]);
       }
     }
-    if (terminate) {
-      actor.ownerWorker?.terminate();
+    // An ended child process cannot answer anything again: stop routing to it, so a later call
+    // fails fast (see `bounceUnroutable`) instead of waiting on a dead worker.
+    if (terminate || childProcess) {
+      if (terminate) actor.ownerWorker?.terminate();
       PostalService.actors.delete(address);
     }
   }
@@ -1282,6 +1284,36 @@ export class PostalService {
       }
     }
     if (errors.length) throw new AggregateError(errors, "shutdownAll failed");
+  }
+
+  /**
+   * A callback message for an actor that is gone (already shut down, or never existed) would
+   * otherwise be dropped, leaving the caller to wait out its whole timeout. Answer it with an
+   * `__actorError` reply instead. Replies themselves are never bounced.
+   */
+  private bounceUnroutable(message: Message): void {
+    if ((message as { reply?: boolean }).reply === true) return;
+    const colon = message.type.indexOf(":");
+    if (colon <= 0) return;
+    const sender = PostalService.actors.get(message.address.fm as ActorId);
+    if (!sender) return;
+    const baseType = message.type.slice(0, colon);
+    try {
+      sender.worker.postMessage({
+        address: { fm: message.address.to, to: message.address.fm },
+        type: message.type,
+        reply: true,
+        payload: {
+          __actorError: {
+            message: `actor ${message.address.to} not found`,
+            type: baseType,
+            event: "actor-not-found",
+          },
+        },
+      });
+    } catch {
+      // The sender's worker is gone too; nobody is waiting.
+    }
   }
 
   private lifecyclePost = (
@@ -1351,6 +1383,7 @@ export class PostalService {
             "Error: Actor not found for message relay:",
             currentMessage.address.to,
           );
+          this.bounceUnroutable(currentMessage as Message);
         }
       }
 
