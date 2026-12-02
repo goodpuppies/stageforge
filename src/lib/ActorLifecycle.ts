@@ -1,5 +1,7 @@
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
 import type { ActorId, ActorW, WorkerKind } from "./types.ts";
+
+const log = getLogger(["stageforge", "lifecycle"]);
 
 export type ActorInspectInfo = {
   hostActorId?: ActorId;
@@ -94,10 +96,7 @@ export async function shutdownActor(
   const closeWorker = options?.closeWorker ?? true;
   const timeoutMs = options?.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
   try {
-    LogChannel.log(
-      "postalserviceCreate",
-      `running shutdown hook for ${actorId} (${reason})`,
-    );
+    log.debug("running shutdown hook for {actorId} ({reason})", { actorId, reason });
     await Promise.race([
       post(
         {
@@ -111,10 +110,7 @@ export async function shutdownActor(
     ]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    LogChannel.log(
-      "postalservice",
-      `shutdown hook failed for ${actorId}: ${message}`,
-    );
+    log.warning("shutdown hook failed for {actorId}: {message}", { actorId, message });
     if (options?.bestEffort) return;
     // Do not replace or forget a worker that has not acknowledged native
     // teardown. Continuing would recreate the FFI lifetime race.
@@ -137,12 +133,7 @@ export async function snapshotActor(
       timeout(`SNAPSHOT timed out for ${actorId}`, SNAPSHOT_TIMEOUT_MS),
     ]);
   } catch (error) {
-    LogChannel.log(
-      "postalservice",
-      `snapshot hook failed for ${actorId}: ${
-        error instanceof Error ? error.message : error
-      }`,
-    );
+    log.warning("snapshot hook failed for {actorId}: {error}", { actorId, error });
     return null;
   }
 }
@@ -159,12 +150,7 @@ export async function restoreActor(
       timeout(`RESTORE timed out for ${actorId}`, RESTORE_TIMEOUT_MS),
     ]);
   } catch (error) {
-    LogChannel.log(
-      "postalservice",
-      `restore hook failed for ${actorId}: ${
-        error instanceof Error ? error.message : error
-      }`,
-    );
+    log.warning("restore hook failed for {actorId}: {error}", { actorId, error });
   }
 }
 

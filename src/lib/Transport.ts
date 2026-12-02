@@ -38,7 +38,10 @@
 import { PostMan } from "./PostMan.ts";
 import { type ActorId, resolveActorId } from "./types.ts";
 import { randomUUID } from "./utils.ts";
+import { getLogger } from "@logtape/logtape";
 import { messagePortTransport } from "./transports/messagePort.ts";
+
+const transportLog = getLogger(["stageforge", "transport"]);
 import {
   type EstablishContext,
   type KindConnection,
@@ -747,10 +750,10 @@ function deliver(
     return;
   }
   Promise.resolve(accept(transport)).catch((error) => {
-    console.error(
-      `[stageforge] transport acceptor "${offer.purpose}" failed:`,
+    transportLog.error("transport acceptor {purpose} failed: {error}", {
+      purpose: offer.purpose,
       error,
-    );
+    });
     transport.close("acceptor failed");
   });
 }

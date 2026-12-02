@@ -5,9 +5,30 @@ import {
   System,
   type TopicName,
 } from "./types.ts";
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
 import { randomUUID } from "./utils.ts";
 import { setLocalProcessId, type TransportOffer } from "./Transport.ts";
+
+const postmanLog = getLogger(["stageforge", "postman"]);
+const networkLog = getLogger(["stageforge", "network"]);
+
+type LogControlHook = {
+  setLevel: (category: string | readonly string[], level: string) => unknown;
+  resetLevels: () => unknown;
+  getConfig: () => unknown;
+};
+
+function getLogControlHook(): LogControlHook | null {
+  const hook = (globalThis as Record<string, unknown>).__petplayLogControl;
+  if (
+    hook && typeof hook === "object" &&
+    typeof (hook as LogControlHook).setLevel === "function" &&
+    typeof (hook as LogControlHook).getConfig === "function"
+  ) {
+    return hook as LogControlHook;
+  }
+  return null;
+}
 
 //default actor functions
 
@@ -101,7 +122,9 @@ async function runShutdownHook(
   closeWorker: boolean,
 ): Promise<true> {
   const InternalPostMan = postman;
-  LogChannel.log("postman", "Running actor shutdown hook...");
+  postmanLog.debug("Running actor shutdown hook for {actorId}", {
+    actorId: InternalPostMan.state.id,
+  });
   await InternalPostMan.functions.__SHUTDOWN__?.(
     payload,
     InternalPostMan.state.id,
@@ -111,7 +134,9 @@ async function runShutdownHook(
     // runFunctions posts the callback response after this function resolves.
     // Closing on the next task lets that acknowledgement reach the parent first.
     setTimeout(() => {
-      LogChannel.log("postman", "Actor shutdown complete; closing worker");
+      postmanLog.debug("Actor shutdown complete; closing worker {actorId}", {
+        actorId: InternalPostMan.state.id,
+      });
       globalThis.close();
     }, 0);
   }
@@ -161,11 +186,10 @@ export function createDefaultActorFunctions(postman: PostMan) {
         payload?.originalPayload || null,
         InternalPostMan.state.id,
       );
-      LogChannel.log(
-        "postmanCreate",
-        `initialized ${InternalPostMan.state.id} actor with args:`,
-        payload?.originalPayload || null,
-      );
+      postmanLog.debug("initialized actor {actorId}", {
+        actorId: InternalPostMan.state.id,
+        args: payload?.originalPayload ?? null,
+      });
     },
     EVALJS: async (payload: { code?: string } | null) => {
       const InternalPostMan = postman;
@@ -237,7 +261,10 @@ export function createDefaultActorFunctions(postman: PostMan) {
             InternalPostMan.state.id,
           );
         } catch (error) {
-          LogChannel.log("postalservice", `__HOTPATCHED__ failed: ${error}`);
+          postmanLog.error("__HOTPATCHED__ failed on {actorId}: {error}", {
+            actorId: InternalPostMan.state.id,
+            error,
+          });
         }
       }
       return result;
@@ -279,13 +306,10 @@ export function createDefaultActorFunctions(postman: PostMan) {
           InternalPostMan.state.addressBook.add(id);
         }
       }
-      LogChannel.log(
-        "postmanNetwork",
-        "contact added to addressbook",
-        InternalPostMan.state.addressBook,
-        "inside",
-        InternalPostMan.state.id,
-      );
+      networkLog.debug("contact added to addressbook on {actorId}", {
+        actorId: InternalPostMan.state.id,
+        addressBookSize: InternalPostMan.state.addressBook.size,
+      });
       return true;
     },
     REMOVECONTACT: (payload: ActorId | ActorId[]) => {
@@ -296,14 +320,27 @@ export function createDefaultActorFunctions(postman: PostMan) {
           InternalPostMan.state.addressBook.delete(id);
         }
       }
-      LogChannel.log(
-        "postmanNetwork",
-        "contact DEL, removed from addressbook",
-        InternalPostMan.state.addressBook,
-        "inside",
-        InternalPostMan.state.id,
-      );
+      networkLog.debug("contact removed from addressbook on {actorId}", {
+        actorId: InternalPostMan.state.id,
+        addressBookSize: InternalPostMan.state.addressBook.size,
+      });
       return true;
+    },
+    SET_LOG_LEVEL: (
+      payload: { category?: string | string[]; level?: string; reset?: boolean } | null,
+    ) => {
+      const hook = getLogControlHook();
+      if (!hook) return { ok: false, reason: "no-log-hook" };
+      if (payload?.reset) return { ok: true, config: hook.resetLevels() };
+      if (!payload?.level) throw new Error("SET_LOG_LEVEL requires `level`");
+      return {
+        ok: true,
+        config: hook.setLevel(payload.category ?? "", payload.level),
+      };
+    },
+    GET_LOG_CONFIG: () => {
+      const hook = getLogControlHook();
+      return hook ? { ok: true, config: hook.getConfig() } : { ok: false, reason: "no-log-hook" };
     },
   } as const;
 }

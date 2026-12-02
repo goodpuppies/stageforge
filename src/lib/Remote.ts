@@ -16,9 +16,12 @@
  * records of earlier ones; the earlier member, which does hear the late one, dials it and sends
  * its own record along. Records arriving this way are handled exactly like the server's.
  */
+import { getLogger } from "@logtape/logtape";
 import type { ActorId, Message } from "./types.ts";
 import type { TopicRecord } from "./SignalingClient.ts";
 import { System } from "./types.ts";
+
+const log = getLogger(["stageforge", "remote"]);
 import {
   decodeWebSocketWorkerMessage,
   encodeWebSocketWorkerMessage,
@@ -239,13 +242,13 @@ export class RemoteConnection {
         void this.#deliverContact(clean, rawHints);
       } else {
         void this.host.deliver(clean).catch((error) =>
-          console.error("[stageforge] remote delivery failed:", error)
+          log.error("remote delivery failed: {error}", { error })
         );
       }
       return;
     }
     void this.host.deliver(message).catch((error) =>
-      console.error("[stageforge] remote delivery failed:", error)
+      log.error("remote delivery failed: {error}", { error })
     );
   }
 
@@ -258,14 +261,17 @@ export class RemoteConnection {
       } else if (Array.isArray(hint.routes) && hint.routes.length > 0) {
         dials.push(
           this.host.ensureRoute(hint.actorId, hint.routes).catch((error) =>
-            console.error(`[stageforge] eager contact dial for ${hint.actorId} failed:`, error)
+            log.error("eager contact dial for {actorId} failed: {error}", {
+              actorId: hint.actorId,
+              error,
+            })
           ),
         );
       }
     }
     if (dials.length > 0) await Promise.all(dials);
     await this.host.deliver(message).catch((error) =>
-      console.error("[stageforge] remote contact delivery failed:", error)
+      log.error("remote contact delivery failed: {error}", { error })
     );
   }
 

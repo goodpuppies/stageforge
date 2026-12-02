@@ -1,4 +1,7 @@
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
+
+const log = getLogger(["stageforge", "signal"]);
+
 export class Signal<T> {
   private resolve: ((value: T) => void) | null = null;
   private promise: Promise<T> | null = null;
@@ -17,7 +20,7 @@ export class Signal<T> {
 
   trigger(value: T): void {
     if (this.resolve) {
-      LogChannel.log("signal", `signal ${this.id.toString()} triggered with value:`, value);
+      log.trace("signal {signalId} triggered", { signalId: this.id.toString(), value });
       this.resolve(value);
     }
   }

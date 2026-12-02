@@ -15,7 +15,9 @@
  *    restore). Only actors defining `__SNAPSHOT__` reload; the others, and refused patches to
  *    the main process, are reported as needing a restart.
  */
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
+
+const hotLog = getLogger(["stageforge", "hotReload"]);
 import type { ActorId } from "./types.ts";
 import type { PostalService } from "./PostalService.ts";
 import {
@@ -157,7 +159,7 @@ export class HotReload {
         }
       } catch (error) {
         if (watcher === this.watcher) {
-          LogChannel.log("postalservice", `[hot] watcher: ${error}`);
+          hotLog.warning("watcher error: {error}", { error });
         }
       }
     })();

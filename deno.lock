@@ -3,7 +3,8 @@
   "specifiers": {
     "jsr:@deno/cache-dir@0.13.2": "0.13.2",
     "jsr:@deno/emit@0.46": "0.46.0",
-    "jsr:@mommysgoodpuppy/logchannel@0.1": "0.1.0",
+    "jsr:@deno/graph@~0.73.1": "0.73.1",
+    "jsr:@logtape/logtape@^2.4.2": "2.4.3",
     "jsr:@std/assert@0.223": "0.223.0",
     "jsr:@std/bytes@0.223": "0.223.0",
     "jsr:@std/fmt@0.223": "0.223.0",
@@ -16,6 +17,7 @@
     "@deno/cache-dir@0.13.2": {
       "integrity": "c22419dfe27ab85f345bee487aaaadba498b005cce3644e9d2528db035c5454d",
       "dependencies": [
+        "jsr:@deno/graph",
         "jsr:@std/fmt",
         "jsr:@std/fs",
         "jsr:@std/io",
@@ -29,8 +31,11 @@
         "jsr:@std/path"
       ]
     },
-    "@mommysgoodpuppy/logchannel@0.1.0": {
-      "integrity": "4001c4ece26bb332d511c6a3e3b0383d4f39d476d375b0dda32a6e42a9259c67"
+    "@deno/graph@0.73.1": {
+      "integrity": "cd69639d2709d479037d5ce191a422eabe8d71bb68b0098344f6b07411c84d41"
+    },
+    "@logtape/logtape@2.4.3": {
+      "integrity": "0a94ca24c07da9dd2f44f5838146a3aaa262f1feb891deed9487d81e5b482d59"
     },
     "@std/assert@0.223.0": {
       "integrity": "eb8d6d879d76e1cc431205bd346ed4d88dc051c6366365b1af47034b0670be24"
@@ -67,7 +72,7 @@
   "workspace": {
     "dependencies": [
       "jsr:@deno/emit@0.46",
-      "jsr:@mommysgoodpuppy/logchannel@0.1",
+      "jsr:@logtape/logtape@^2.4.2",
       "npm:acorn@^8.19.0"
     ]
   }

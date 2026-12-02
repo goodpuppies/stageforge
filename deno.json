@@ -4,7 +4,7 @@
   "exports": "./mod.ts",
   "license": "MIT",
   "imports": {
-    "@mommysgoodpuppy/logchannel": "jsr:@mommysgoodpuppy/logchannel@^0.1.0",
+    "@logtape/logtape": "jsr:@logtape/logtape@^2.4.2",
     "@deno/emit": "jsr:@deno/emit@^0.46.0",
     "acorn": "npm:acorn@^8.19.0"
   }

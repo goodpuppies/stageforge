@@ -22,7 +22,10 @@ import {
   postManTransportScope,
   type TransportScope,
 } from "./Transport.ts";
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
+
+const postmanLog = getLogger(["stageforge", "postman"]);
+const routeLog = getLogger(["stageforge", "route"]);
 
 export function createActorRef<
   T extends GenericActorFunctions = GenericActorFunctions,
@@ -111,10 +114,10 @@ export class PostMan {
       const cloned = structuredClone(message, { transfer });
       queueMicrotask(() => {
         void local.dispatch(cloned).catch((error) => {
-          console.error(
-            `[stageforge] local dispatch error in ${local.state.name}:`,
+          postmanLog.error("local dispatch error in {actor}: {error}", {
+            actor: local.state.name,
             error,
-          );
+          });
         });
       });
     },
@@ -145,16 +148,14 @@ export class PostMan {
           ? PostMan.primary
           : PostMan.instances.get(message.address.to as ActorId);
         if (!actor) {
-          console.error(
-            `[stageforge] no hosted route for ${message.address.to}`,
-          );
+          postmanLog.error("no hosted route for {to}", { to: message.address.to });
           return;
         }
         void actor.dispatch(message).catch((error) => {
-          console.error(
-            `[stageforge] unhandled dispatch error in ${actor.state.name}:`,
+          postmanLog.error("unhandled dispatch error in {actor}: {error}", {
+            actor: actor.state.name,
             error,
-          );
+          });
         });
       };
       this.ready = this.initialized;
@@ -249,17 +250,17 @@ export class PostMan {
     };
     scope.addEventListener?.("unhandledrejection", (event: any) => {
       event.preventDefault?.();
-      console.error(
-        `[stageforge] unhandled rejection in actor ${actorName}:`,
-        event?.reason,
-      );
+      postmanLog.error("unhandled rejection in actor {actor}: {reason}", {
+        actor: actorName,
+        reason: event?.reason,
+      });
     });
     scope.addEventListener?.("error", (event: any) => {
       event.preventDefault?.();
-      console.error(
-        `[stageforge] uncaught error in actor ${actorName}:`,
-        event?.error ?? event?.message,
-      );
+      postmanLog.error("uncaught error in actor {actor}: {error}", {
+        actor: actorName,
+        error: event?.error ?? event?.message,
+      });
     });
   }
 
@@ -284,7 +285,7 @@ export class PostMan {
       type: "CREATE",
       payload: payload,
     }, true) as ActorId;
-    LogChannel.log("actorroute", {
+    routeLog.trace("postman-create-result {actorname} -> {result}", {
       event: "postman-create-result",
       requester: this.state.id,
       actorname,
@@ -364,7 +365,7 @@ export class PostMan {
           ? target.map((item) => resolveActorId(item))
           : resolveActorId(target),
       };
-      LogChannel.log("actorroute", {
+      routeLog.trace("postman-resolve-target {type} -> {resolvedTarget}", {
         event: "postman-resolve-target",
         actor: this.state?.id,
         type: message.type,

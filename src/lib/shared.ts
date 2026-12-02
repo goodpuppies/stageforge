@@ -8,7 +8,9 @@ import {
   StandardizeAddress,
 } from "./utils.ts";
 import { Signal } from "./Signal.ts";
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
+
+const routeLog = getLogger(["stageforge", "route"]);
 
 function isMessagePort(value: unknown): value is MessagePort {
   return typeof MessagePort !== "undefined" && value instanceof MessagePort;
@@ -60,18 +62,15 @@ export async function runFunctions(
     const detail = error instanceof Error
       ? { message: error.message, stack: error.stack }
       : { message: String(error) };
-    LogChannel.log("actorroute", {
+    routeLog.error("{event} for {baseType} on {to}: {error}", {
       event,
       baseType,
       originalType: message.type,
       from: message.address.fm,
       to: message.address.to,
       error: detail.message,
-      ...(extra ?? {}),
+      ...(extra && typeof extra === "object" ? extra as Record<string, unknown> : {}),
     });
-    console.error(
-      `[stageforge] ${event} for "${baseType}" on ${message.address.to}: ${detail.message}`,
-    );
     if (callbackId) {
       // Without this the caller waits out its whole timeout for a reply that
       // can never arrive.
@@ -178,7 +177,11 @@ export async function PostMessage(
   if (!ctx.worker) {
     const actor = PostalService.actors.get(message.address.to);
     if (!actor) {
-      console.error("Actor not found: ", message);
+      routeLog.error("Actor not found: {to} for message {type}", {
+        to: message.address.to,
+        from: message.address.fm,
+        type: message.type,
+      });
       throw new Error(`Actor not found: ${message.address.to}`);
     }
     worker = actor.worker;
@@ -220,7 +223,7 @@ export async function PostMessage(
     }
 
     worker.postMessage(message, transfer ?? []);
-    LogChannel.log("actorroute", {
+    routeLog.trace("post-callback {type} {from} -> {to}", {
       event: "post-callback",
       type: message.type,
       from: message.address.fm,
@@ -247,7 +250,7 @@ export async function PostMessage(
       callbackMap.delete(callbackId);
     }
   } else {
-    LogChannel.log("actorroute", {
+    routeLog.trace("post {type} {from} -> {to}", {
       event: "post",
       type: message.type,
       from: message.address.fm,

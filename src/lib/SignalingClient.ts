@@ -1,4 +1,6 @@
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
+
+const log = getLogger(["stageforge", "signaling"]);
 import type { ActorId } from "./types.ts";
 
 /**
@@ -155,7 +157,7 @@ export class SignalingClient {
       const ws = new WebSocket(this.serverUrl);
       this.ws = ws;
       ws.addEventListener("open", () => {
-        LogChannel.log("signaling", "Connected to signaling server");
+        log.info("Connected to signaling server {serverUrl}", { serverUrl: this.serverUrl });
         for (const text of this.queue.splice(0)) ws.send(text);
         resolve();
       });
@@ -169,16 +171,15 @@ export class SignalingClient {
         if (isWireTopicRecord(record)) this.onRecord?.(record);
       });
       ws.addEventListener("close", () => {
-        LogChannel.log("signaling", "Disconnected from signaling server");
+        log.info("Disconnected from signaling server {serverUrl}", { serverUrl: this.serverUrl });
         this.ws = null;
         this.connecting = null;
         resolve();
       });
       ws.addEventListener("error", () => {
-        LogChannel.error(
-          "default",
-          "Signaling server unreachable; topics stay local",
-        );
+        log.warning("Signaling server unreachable; topics stay local", {
+          serverUrl: this.serverUrl,
+        });
       });
     });
     return this.connecting;

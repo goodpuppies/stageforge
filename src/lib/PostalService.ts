@@ -15,7 +15,10 @@ import {
 } from "./types.ts";
 import { PostMessage, runFunctions } from "./shared.ts";
 import { popTransferForPost, resolveActorRefsForClone } from "./utils.ts";
-import { LogChannel } from "@mommysgoodpuppy/logchannel";
+import { getLogger } from "@logtape/logtape";
+
+const postalLog = getLogger(["stageforge", "postal"]);
+const perfLog = getLogger(["stageforge", "postal", "perf"]);
 import {
   handleTransportCancel,
   handleTransportOffer,
@@ -138,7 +141,7 @@ export class PostalService {
     PostalService._isPerfLoggingPhysicallyOn = enabled; // Set the internal state
 
     if (enabled) {
-      LogChannel.log("postalservice", "Performance logging ENABLED.");
+      postalLog.debug("Performance logging ENABLED.");
       if (PostalService.perfSummaryTimer === null) {
         PostalService.lastPerfSummaryTime = performance.now();
         PostalService.currentPeriodPerfData = [];
@@ -146,27 +149,20 @@ export class PostalService {
           PostalService.logPerfSummary,
           PostalService.perfSummaryIntervalMs,
         ) as unknown as number;
-        LogChannel.log(
-          "postalservice",
-          `Perf summary timer STARTED with interval ${PostalService.perfSummaryIntervalMs}ms.`,
-        );
+        postalLog.debug("Perf summary timer STARTED with interval {intervalMs}ms.", {
+          intervalMs: PostalService.perfSummaryIntervalMs,
+        });
       } else {
-        LogChannel.log(
-          "postalservice",
-          "Perf summary timer was already running.",
-        );
+        postalLog.debug("Perf summary timer was already running.");
       }
     } else {
-      LogChannel.log("postalservice", "Performance logging DISABLED.");
+      postalLog.debug("Performance logging DISABLED.");
       if (PostalService.perfSummaryTimer !== null) {
         clearInterval(PostalService.perfSummaryTimer);
         PostalService.perfSummaryTimer = null;
-        LogChannel.log("postalservice", "Perf summary timer STOPPED.");
+        postalLog.debug("Perf summary timer STOPPED.");
         if (PostalService.currentPeriodPerfData.length > 0) {
-          LogChannel.log(
-            "postalservice",
-            "Logging final performance summary data...",
-          );
+          postalLog.debug("Logging final performance summary data...");
           PostalService.logPerfSummary();
         }
       }
@@ -192,7 +188,7 @@ export class PostalService {
     }
     if (customWorkerClass) {
       PostalService.WorkerClass = customWorkerClass;
-      LogChannel.log("postalservice", "Using custom Worker implementation");
+      postalLog.debug("Using custom Worker implementation");
     }
     if (systemHandlers) {
       // Custom System handlers live alongside built-in runtime functions; built-ins stay intact.
@@ -399,7 +395,7 @@ export class PostalService {
     PostalService.currentPeriodPerfData = []; // Clear for the next interval
 
     if (dataToSummarize.length === 0) {
-      LogChannel.log("postalperfsummary", {
+      perfLog.debug("perf summary (idle)", {
         intervalMs: parseFloat(actualIntervalMs.toFixed(3)),
         totalMessages: 0,
         totalProcessingTimeMs: 0,
@@ -462,7 +458,7 @@ export class PostalService {
       }
     }
 
-    LogChannel.log("postalperfsummary", {
+    perfLog.debug("perf summary {totalMessages} msgs avg={avgProcessingTimeMs}ms p95={p95ProcessingTimeMs}ms", {
       intervalMs: parseFloat(actualIntervalMs.toFixed(3)),
       totalMessages: numMessages,
       totalProcessingTimeMs: parseFloat(totalDurationMs.toFixed(3)),
@@ -496,11 +492,11 @@ export class PostalService {
     serverUrl: string,
     options: { reannounceMs?: number } = {},
   ): void {
-    LogChannel.log("initSignalingClient", serverUrl);
+    postalLog.debug("initializing signaling client {serverUrl}", { serverUrl });
     this.signalingClient = new SignalingClient(serverUrl);
     this.signalingClient.onRecord = (record) =>
       void this.onWireTopicRecord(record).catch((error) =>
-        LogChannel.log("postalservice", "topic record failed:", error)
+        postalLog.warning("topic record failed: {error}", { error })
       );
     void this.signalingClient.connect();
     if (this.reannounceTimer === null) {
@@ -596,10 +592,10 @@ export class PostalService {
     } catch (error) {
       // Retry on the next join rather than caching the failure.
       this.remoteEndpoint = null;
-      console.error(
-        `[stageforge] remote carrier ${kind.kind} unavailable:`,
-        error instanceof Error ? error.message : error,
-      );
+      postalLog.error("remote carrier {kind} unavailable: {error}", {
+        kind: kind.kind,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   }
@@ -814,7 +810,7 @@ export class PostalService {
       this.remotePolicy ? this.remotePolicy(message, connection) : true,
     topicRecord: (record, connection) =>
       void this.onTopicRecord(record, connection).catch((error) =>
-        LogChannel.log("postalservice", "topic record failed:", error)
+        postalLog.warning("topic record failed: {error}", { error })
       ),
     describeContact: (actorId) => {
       if (this.isLocal(actorId)) return { actorId, sameConnection: true };
@@ -864,12 +860,7 @@ export class PostalService {
         undefined,
         payload.worker,
       );
-      LogChannel.log(
-        "postalserviceCreate",
-        "created actor id: ",
-        id,
-        "sending back to creator",
-      );
+      postalLog.debug("created actor {actorId}", { actorId: id });
       return id;
     },
     CREATE_NATIVE: async (payload: NativeSubprocessOptions) => {
@@ -885,11 +876,7 @@ export class PostalService {
       return await this.reboot(payload ?? null);
     },
     LOADED: (payload: { actorId: ActorId; callbackKey: string }) => {
-      LogChannel.log(
-        "postalservice",
-        "new actor loaded, id: ",
-        payload.actorId,
-      );
+      postalLog.debug("actor loaded {actorId}", { actorId: payload.actorId });
 
       for (const [key, signal] of this.callbackMap.entries()) {
         if (key.toString() === payload.callbackKey) {
@@ -1029,7 +1016,7 @@ export class PostalService {
     actorId?: ActorId,
     workerKind?: WorkerKind,
   ): Promise<ActorId> {
-    LogChannel.log("postalserviceCreate", "creating", address);
+    postalLog.debug("creating actor {address}", { address, workerKind });
     // Resolve relative to Deno.cwd()
 
     let workerUrl: string;
@@ -1100,7 +1087,7 @@ export class PostalService {
       this.callbackMap.delete(callbackKey);
     }
 
-    LogChannel.log("postalserviceCreate", "created", id);
+    postalLog.debug("created actor {actorId}", { actorId: id, address, workerKind });
     PostalService.actors.set(id, {
       worker,
       workerKind,
@@ -1333,11 +1320,11 @@ export class PostalService {
     const originalSender = message.address.fm;
     PostalService.lastSender = originalSender; // Keep this for TOPICUPDATE logic
 
-    LogChannel.log(
-      "postalserviceOnMessage",
-      "postalService handleMessage",
-      message,
-    );
+    postalLog.trace("handleMessage {type} {from} -> {to}", {
+      type: message.type,
+      from: message.address.fm,
+      to: message.address.to,
+    });
     const addresses = Array.isArray(message.address.to)
       ? message.address.to
       : [message.address.to];
@@ -1378,11 +1365,11 @@ export class PostalService {
           );
           actor.worker.postMessage(cloneMessage, transfer ?? []);
         } else {
-          LogChannel.log(
-            "postalservice",
-            "Error: Actor not found for message relay:",
-            currentMessage.address.to,
-          );
+          postalLog.warning("actor not found for message relay: {to}", {
+            to: currentMessage.address.to,
+            from: originalSender,
+            type: currentMessage.type,
+          });
           this.bounceUnroutable(currentMessage as Message);
         }
       }
@@ -1407,7 +1394,7 @@ export class PostalService {
         PostalService.messageTimings.push(perfEntry);
         PostalService.currentPeriodPerfData.push(perfEntry);
         if (processingTimeMs > PostalService.perfLogConsoleThresholdMs) {
-          LogChannel.log("postalperf", perfEntry);
+          perfLog.debug("slow message {messageType} ({durationMs}ms)", { ...perfEntry });
         }
       }
     }
@@ -1470,7 +1457,7 @@ export class PostalService {
           }
           PostalService.currentPeriodPerfData.push(perfEntry);
           if (duration > PostalService.perfLogConsoleThresholdMs) {
-            LogChannel.log("postalperf", perfEntry);
+            perfLog.debug("slow sync send {messageType} ({durationMs}ms)", { ...perfEntry });
           }
         }
         return result;
@@ -1501,16 +1488,15 @@ export class PostalService {
           }
           PostalService.currentPeriodPerfData.push(perfEntry);
           if (duration > PostalService.perfLogConsoleThresholdMs) {
-            LogChannel.log("postalperf", perfEntry);
+            perfLog.debug("slow sync send {messageType} ({durationMs}ms)", { ...perfEntry });
           }
         }
       }
     } else {
-      LogChannel.log(
-        "postalservice",
-        "Error: Actor not found for PostalService.PostMessage:",
-        actualTarget,
-      );
+      postalLog.warning("actor not found for PostalService.PostMessage: {target}", {
+        target: actualTarget,
+        type: message.type,
+      });
       if (cb) {
         return Promise.reject(new Error(`Actor not found: ${actualTarget}`));
       }
