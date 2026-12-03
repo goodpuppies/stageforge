@@ -129,8 +129,8 @@ export class RemoteConnection {
   /** True once this connection's peer identity is PQ-verified (either by transport or app channel binding). */
   verified: boolean;
   #routes = new Map<ActorId, Worker>();
-  /** Outbound callback IDs we sent over this connection, so replies to our own requests pass policy. */
-  #pendingCallbacks = new Set<string>();
+  /** Outbound callback IDs we sent over this connection, so replies pass policy and drops fail fast. */
+  #pendingCallbacks = new Map<string, { fm: ActorId; to: ActorId; type: string }>();
   #isClosed = false;
   #resolveClosed!: (reason: string) => void;
 
@@ -183,18 +183,29 @@ export class RemoteConnection {
   }
 
   send(message: Message): void {
-    if (this.#isClosed) return;
-    if (typeof message?.type === "string") {
-      const colon = message.type.indexOf(":");
-      if (colon > 0) {
-        const cbId = message.type.slice(colon + 1);
-        if (cbId) {
-          this.#pendingCallbacks.add(cbId);
-          // Cap memory if a remote peer never replies.
-          if (this.#pendingCallbacks.size > 4096) {
-            const oldest = this.#pendingCallbacks.values().next().value;
-            if (oldest !== undefined) this.#pendingCallbacks.delete(oldest);
-          }
+    const isRequest = (message as { reply?: boolean }).reply !== true;
+    const colon = typeof message?.type === "string" ? message.type.indexOf(":") : -1;
+    if (this.#isClosed) {
+      if (isRequest && colon > 0 && typeof message.address?.to === "string") {
+        this.#rejectPending(
+          { fm: message.address.fm, to: message.address.to as ActorId, type: message.type },
+          "connection already closed",
+        );
+      }
+      return;
+    }
+    if (isRequest && colon > 0 && typeof message.address?.to === "string") {
+      const cbId = message.type.slice(colon + 1);
+      if (cbId) {
+        this.#pendingCallbacks.set(cbId, {
+          fm: message.address.fm,
+          to: message.address.to as ActorId,
+          type: message.type,
+        });
+        // Cap memory if a remote peer never replies.
+        if (this.#pendingCallbacks.size > 4096) {
+          const oldest = this.#pendingCallbacks.keys().next().value;
+          if (oldest !== undefined) this.#pendingCallbacks.delete(oldest);
         }
       }
     }
@@ -205,6 +216,27 @@ export class RemoteConnection {
       return;
     }
     this.carrier.send(message);
+  }
+
+  #rejectPending(
+    pending: { fm: ActorId; to: ActorId; type: string },
+    reason: string,
+  ): void {
+    if (!this.host.isLocal(pending.fm)) return;
+    const colon = pending.type.indexOf(":");
+    const baseType = colon > 0 ? pending.type.slice(0, colon) : pending.type;
+    void this.host.deliver({
+      address: { fm: pending.to, to: pending.fm },
+      type: pending.type,
+      reply: true,
+      payload: {
+        __actorError: {
+          message: `remote connection closed (${reason})`,
+          type: baseType,
+          event: "connection-closed",
+        },
+      },
+    }).catch(() => {});
   }
 
   describeContact(actorId: ActorId): ContactRouteHint | null {
@@ -328,6 +360,11 @@ export class RemoteConnection {
     this.carrier.onclose = null;
     for (const [id, route] of this.#routes) this.host.detachProxy(id, route);
     this.#routes.clear();
+    const pending = [...this.#pendingCallbacks.values()];
+    this.#pendingCallbacks.clear();
+    for (const entry of pending) {
+      this.#rejectPending(entry, reason);
+    }
     this.#resolveClosed(reason);
   }
 }
