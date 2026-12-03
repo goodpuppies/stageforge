@@ -40,6 +40,12 @@ export interface Carrier {
   readonly peer?: string;
   /** Connection trust tier: relay-only `"discovery"` or upgraded `"direct"` P2P. */
   readonly tier?: CarrierTier;
+  /** TLS 1.3 channel binding (base64url) exported from this carrier's transport session. */
+  readonly channelBinding?: string;
+  /** Negotiated TLS key exchange group name (e.g. `X25519MLKEM768`), when available. */
+  readonly kex?: string;
+  /** Whether the carrier's own peer authentication is post-quantum (false while iroh uses Ed25519). */
+  readonly pqAuth?: boolean;
 }
 
 /** How this process is reached from others (see `PostalService.registerRemoteCarrier`). */
@@ -112,6 +118,11 @@ export class RemoteConnection {
   readonly closed: Promise<string>;
   readonly peerId: string | null;
   readonly tier: CarrierTier;
+  readonly channelBinding: string | null;
+  readonly kex: string | null;
+  readonly transportPqAuth: boolean;
+  /** True once this connection's peer identity is PQ-verified (either by transport or app channel binding). */
+  verified: boolean;
   #routes = new Map<ActorId, Worker>();
   /** Outbound callback IDs we sent over this connection, so replies to our own requests pass policy. */
   #pendingCallbacks = new Set<string>();
@@ -126,6 +137,10 @@ export class RemoteConnection {
   ) {
     this.peerId = carrier.peer || null;
     this.tier = carrier.tier ?? "direct";
+    this.channelBinding = carrier.channelBinding || null;
+    this.kex = carrier.kex || null;
+    this.transportPqAuth = carrier.pqAuth === true;
+    this.verified = this.transportPqAuth || !this.channelBinding;
     this.closed = new Promise((resolve) => this.#resolveClosed = resolve);
     carrier.onclose = (reason) => this.#ended(reason ?? "closed");
     carrier.onmessage = (data) => this.#receive(data as Message);
@@ -177,6 +192,12 @@ export class RemoteConnection {
           }
         }
       }
+    }
+    if ("_channelBinding" in message) {
+      const clean = { ...message };
+      delete clean._channelBinding;
+      this.carrier.send(clean);
+      return;
     }
     this.carrier.send(message);
   }
@@ -231,23 +252,27 @@ export class RemoteConnection {
       return;
     }
     const rawHints = (message as Message & { _contactRoutes?: ContactRouteHint[] })._contactRoutes;
+    // Always overwrite or clear `_channelBinding` from this local connection's TLS exporter so
+    // a remote peer can never spoof it over the wire.
+    const delivered = { ...message } as Message & { _contactRoutes?: unknown };
+    if (this.channelBinding) delivered._channelBinding = this.channelBinding;
+    else delete delivered._channelBinding;
     if (
-      (message.type === "ADDCONTACT" || message.type.startsWith("ADDCONTACT:")) &&
+      (delivered.type === "ADDCONTACT" || delivered.type.startsWith("ADDCONTACT:")) &&
       Array.isArray(rawHints) && rawHints.length > 0
     ) {
-      const clean = { ...message } as Message & { _contactRoutes?: unknown };
-      delete clean._contactRoutes;
+      delete delivered._contactRoutes;
       // Only trusted direct connections may trigger eager dials via `_contactRoutes`.
       if (this.tier === "direct") {
-        void this.#deliverContact(clean, rawHints);
+        void this.#deliverContact(delivered, rawHints);
       } else {
-        void this.host.deliver(clean).catch((error) =>
+        void this.host.deliver(delivered).catch((error) =>
           log.error("remote delivery failed: {error}", { error })
         );
       }
       return;
     }
-    void this.host.deliver(message).catch((error) =>
+    void this.host.deliver(delivered).catch((error) =>
       log.error("remote delivery failed: {error}", { error })
     );
   }

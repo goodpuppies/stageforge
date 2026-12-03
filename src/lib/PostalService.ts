@@ -935,23 +935,55 @@ export class PostalService {
           connection.attach(actorId, { replace: true });
         }
       }
-      return { peerId: connection.peerId, tier: connection.tier };
+      return {
+        peerId: connection.peerId,
+        tier: connection.tier,
+        channelBinding: connection.channelBinding,
+        verified: connection.verified,
+      };
+    },
+    VERIFY_DIRECT: (payload: { peerId?: string; channelBinding: string }) => {
+      if (typeof payload?.channelBinding !== "string" || !payload.channelBinding) return false;
+      let matched = false;
+      for (const conn of this.connections) {
+        if (
+          conn.tier === "direct" &&
+          conn.channelBinding === payload.channelBinding &&
+          (!payload.peerId || conn.peerId === payload.peerId)
+        ) {
+          conn.verified = true;
+          matched = true;
+        }
+      }
+      return matched;
     },
     REMOTE_PEER_INFO: (payload: { actorId: ActorId }) => {
       const actorId = payload?.actorId;
       if (!actorId) return null;
-      // Prefer a direct connection if the actor was upgraded.
+      // Match the connection that currently owns `actorId`'s active route worker so
+      // `channelBinding` always matches the exact connection outbound messages use.
+      const activeWorker = PostalService.actors.get(actorId)?.worker;
       let found: RemoteConnection | null = null;
       for (const conn of this.connections) {
+        if (activeWorker && conn.routeWorker(actorId) === activeWorker) {
+          found = conn;
+          break;
+        }
         if (conn.routes().includes(actorId)) {
-          if (conn.tier === "direct") {
-            found = conn;
-            break;
-          }
-          found ??= conn;
+          if (conn.tier === "direct") found = conn;
+          else found ??= conn;
         }
       }
-      return found ? { peerId: found.peerId, tier: found.tier } : null;
+      return found
+        ? {
+          peerId: found.peerId,
+          tier: found.tier,
+          channelBinding: found.channelBinding,
+          kex: found.kex,
+          verified: found.verified,
+          transportPqAuth: found.transportPqAuth,
+        }
+        : null;
     },
     TOPICUPDATE: async (payload: { delete: boolean; name: TopicName; key?: string }) => {
       const topic = payload.name;

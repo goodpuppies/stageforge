@@ -141,6 +141,8 @@ export type AddressedMessage<K extends MessageType> = BaseMessage<K> & {
     to: ActorId | ActorId[];
   };
   transfer?: Transferable[];
+  /** Local transport TLS channel binding attached by `RemoteConnection` on receive (never from wire). */
+  _channelBinding?: string;
 };
 
 // TargetedMessage interface
