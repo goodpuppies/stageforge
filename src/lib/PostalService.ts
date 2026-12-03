@@ -808,6 +808,31 @@ export class PostalService {
     deliver: (message) => this.OnMessage(message),
     allowRemoteMessage: (message, connection) =>
       this.remotePolicy ? this.remotePolicy(message, connection) : true,
+    canAdoptRoute: (actorId, connection) => {
+      if (this.isLocal(actorId)) return false;
+      const activeWorker = PostalService.actors.get(actorId)?.worker;
+      if (!activeWorker) return true;
+      let owner: RemoteConnection | null = null;
+      for (const conn of this.connections) {
+        if (conn.routeWorker(actorId) === activeWorker) {
+          owner = conn;
+          break;
+        }
+      }
+      if (!owner || owner === connection) return true;
+      // Allow upgrading an actor learned on a discovery link onto a direct connection.
+      if (owner.tier === "discovery" && connection.tier === "direct") return true;
+      // Allow the same authenticated direct peer (e.g. simultaneous-dial glare or reconnect).
+      if (
+        owner.tier === "direct" &&
+        connection.tier === "direct" &&
+        owner.peerId !== null &&
+        owner.peerId === connection.peerId
+      ) {
+        return true;
+      }
+      return false;
+    },
     topicRecord: (record, connection) =>
       void this.onTopicRecord(record, connection).catch((error) =>
         postalLog.warning("topic record failed: {error}", { error })

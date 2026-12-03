@@ -100,6 +100,11 @@ export interface RemoteHost {
   deliver(message: Message): Promise<void>;
   /** Optional policy gate for incoming remote messages. */
   allowRemoteMessage?: RemoteMessagePolicy;
+  /**
+   * Whether `connection` may accept/adopt messages claiming `fm === actorId` when `actorId`
+   * already has a route elsewhere. Prevents cross-peer `fm` spoofing and route hijacking.
+   */
+  canAdoptRoute?(actorId: ActorId, connection: RemoteConnection): boolean;
   /** A topic record sent over this connection by the actor it describes. */
   topicRecord(record: TopicRecord, connection: RemoteConnection): void;
   /** Describe how peers can reach `actorId` when sharing it via `ADDCONTACT`. */
@@ -220,11 +225,27 @@ export class RemoteConnection {
       from === System
     ) return;
     if (!this.host.isLocal(to)) return;
+    // A remote connection may never impersonate a local actor.
+    if (this.host.isLocal(from)) {
+      log.warning("dropped remote message spoofing local actor {from} on {tier} connection", {
+        from,
+        tier: this.tier,
+      });
+      return;
+    }
     if (!this.host.hasRoute(from)) {
       this.attach(from);
-    } else if (this.tier === "direct" && !this.#routes.has(from)) {
-      // Upgrade an actor previously learned on a discovery link onto this direct connection.
-      this.attach(from, { replace: true });
+    } else if (!this.#routes.has(from)) {
+      if (this.host.canAdoptRoute?.(from, this)) {
+        // Legitimate upgrade from discovery -> direct (or same-peer direct reconnect).
+        this.attach(from, { replace: true });
+      } else {
+        log.warning(
+          "dropped remote message spoofing routed actor {from} from peer {peer} ({tier})",
+          { from, peer: this.peerId ?? "unknown", tier: this.tier },
+        );
+        return;
+      }
     }
     if (message.type === TOPIC_RECORD) {
       const record = message.payload as TopicRecord | null;
