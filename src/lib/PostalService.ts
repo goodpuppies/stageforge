@@ -106,7 +106,12 @@ function perfRouteString(value: string | string[]): string {
 export class PostalService {
   public static actors: Map<ActorId, ActorW> = new Map();
   public static lastSender: ActorId | null = null;
-  public static onActorWorkerError?: (event: ErrorEvent) => void;
+  /**
+   * An actor worker's error. `workerUrl` is the module the worker was created from, for an actor
+   * this PostalService created (none for a proxy), so the host can tell which actor failed:
+   * calling `event.preventDefault()` keeps the error from being rethrown in the host.
+   */
+  public static onActorWorkerError?: (event: ErrorEvent, workerUrl?: string) => void;
   private static topicRegistry: Map<TopicName, Set<ActorId>> = new Map();
   private callbackMap: Map<symbol, Signal<any>> = new Map();
   private static WorkerClass: WorkerConstructor = Worker;
@@ -1094,7 +1099,18 @@ export class PostalService {
     });
     worker.onmessage = (event: MessageEvent<Message>) =>
       this.OnMessage(event.data);
-    worker.onerror = (event) => PostalService.onActorWorkerError?.(event);
+    // A worker that fails before it is ready fails its creation too, instead of timing out.
+    let rejectCreation: ((error: Error) => void) | null = null;
+    const creationFailed = new Promise<never>((_, reject) => {
+      rejectCreation = reject;
+    });
+    creationFailed.catch(() => {});
+    worker.onerror = (event) => {
+      rejectCreation?.(
+        new Error(`Actor ${address} failed while starting: ${event.message}`),
+      );
+      PostalService.onActorWorkerError?.(event, workerUrl);
+    };
     worker.onmessageerror = () =>
       PostalService.onActorWorkerError?.(
         new ErrorEvent("messageerror", {
@@ -1125,6 +1141,7 @@ export class PostalService {
     try {
       id = await Promise.race([
         actorSignal.wait(),
+        creationFailed,
         new Promise<never>((_, reject) => {
           setTimeout(
             () =>
@@ -1141,6 +1158,7 @@ export class PostalService {
       worker.terminate();
       throw error;
     } finally {
+      rejectCreation = null;
       this.callbackMap.delete(callbackKey);
     }
 
