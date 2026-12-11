@@ -107,9 +107,11 @@ export async function runFunctions(
     return;
   }
 
-  // `cb: true` adds a callback id to the message type. Only those messages
-  // should receive returned values; fire-and-forget sends must ignore returns.
-  if (callbackId && ret !== undefined) {
+  // `cb: true` adds a callback id to the message type. Always reply when a caller
+  // is awaiting one — including `void` handlers that return `undefined` — so the
+  // caller resolves instead of hanging forever. Fire-and-forget sends have no
+  // `callbackId` and ignore returns.
+  if (callbackId) {
     // Use the same format for response: baseType:callbackId
     const responseType = `${baseType}:${callbackId}`;
 
