@@ -48,6 +48,8 @@ Deno.test({
       );
       const contacts = await ask<string[]>(postal, watcher, "CONTACTS");
       assert(!contacts.includes(leaver), "leaver should be out of the addressbook");
+      const heard = await ask<string[]>(postal, watcher, "HEARD");
+      assert(heard.includes(leaver), `onContactRemoved listeners hear it too: ${heard}`);
       // An actor that never knew the leaver gets no hook call.
       const other = await ask<string[]>(postal, bystander, "REMOVED");
       assert(!other.includes(leaver), `bystander should not react: ${other}`);
@@ -103,6 +105,26 @@ Deno.test({
       await postal.shutdown(owner);
       assert(!PostalService.actors.has(owned), "owned child stops with its owner");
       assert(PostalService.actors.has(free), "free child keeps running");
+    } finally {
+      await postal.shutdownAll({ bestEffort: true });
+    }
+  },
+});
+
+Deno.test({
+  ...options,
+  name: "an actor that owns what it creates does not need to say so each time",
+  async fn() {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    const owner = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    try {
+      await ask(postal, owner, "OWN_CREATED", true);
+      const owned = await ask<ActorId>(postal, owner, "SPAWN", {});
+      const optedOut = await ask<ActorId>(postal, owner, "SPAWN", { owned: false });
+      await postal.shutdown(owner);
+      assert(!PostalService.actors.has(owned), "child stops with its owner");
+      assert(PostalService.actors.has(optedOut), "owned: false still wins");
     } finally {
       await postal.shutdownAll({ bestEffort: true });
     }

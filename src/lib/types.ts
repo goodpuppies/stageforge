@@ -126,7 +126,8 @@ export type ActorCreateOptions = {
   worker?: WorkerKind;
   /**
    * Stop the new actor when its creator stops or its worker dies. A hot reload of the creator
-   * keeps it. Without this, created actors live until they are shut down themselves.
+   * keeps it. Without this, created actors live until they are shut down themselves. Defaults to
+   * the creator's `PostMan.ownsCreated`.
    */
   owned?: boolean;
 };

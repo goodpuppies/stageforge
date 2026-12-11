@@ -125,6 +125,9 @@ export class PostMan {
   private readonly lastHeard = new Map<ActorId, number>();
   private readonly pinging = new Set<ActorId>();
   private keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly contactRemovedListeners = new Set<(contact: ActorId) => void>();
+  /** Actors this one creates stop when it stops, unless `create` says `owned: false`. */
+  ownsCreated = false;
   private readonly outgoing = {
     postMessage: (message: Message, transfer: Transferable[] = []) => {
       const local = PostMan.instances.get(message.address.to as ActorId);
@@ -270,6 +273,16 @@ export class PostMan {
   }
 
   /**
+   * Calls `listener` with each contact that leaves this actor's addressbook, after `REMOVECONTACT`
+   * or the keepalive. For code that is not the actor's own handler table, such as code loaded into
+   * it. Returns the function that removes the listener.
+   */
+  onContactRemoved(listener: (contact: ActorId) => void): () => void {
+    this.contactRemovedListeners.add(listener);
+    return () => this.contactRemovedListeners.delete(listener);
+  }
+
+  /**
    * @internal Removes contacts from the addressbook and runs `__CONTACTREMOVED__` for each one
    * that was there. The default `REMOVECONTACT` handler calls this.
    */
@@ -278,6 +291,16 @@ export class PostMan {
       if (typeof contact !== "string" || !contact) continue;
       this.lastHeard.delete(contact);
       if (!this.state.addressBook.delete(contact)) continue;
+      for (const listener of [...this.contactRemovedListeners]) {
+        try {
+          listener(contact);
+        } catch (error) {
+          postmanLog.error("contact-removed listener failed on {actorId}: {error}", {
+            actorId: this.id,
+            error,
+          });
+        }
+      }
       try {
         await this.functions.__CONTACTREMOVED__?.(contact, this.id);
       } catch (error) {
@@ -399,11 +422,12 @@ export class PostMan {
       worker?: string;
       owned?: boolean;
     }
+    // URL objects do not survive the copy to the hub.
     const payload: payload = {
-      actorname,
-      ...(base ? { base } : {}),
+      actorname: (actorname instanceof URL ? actorname.href : actorname) as tsfile,
+      ...(base ? { base: (base instanceof URL ? base.href : base) as tsfile } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
-      ...(options?.owned ? { owned: true } : {}),
+      ...((options?.owned ?? this.ownsCreated) ? { owned: true } : {}),
     };
     const result = await this.PostMessage({
       target: System,
@@ -505,6 +529,9 @@ export class PostMan {
     options?: ActorCreateOptions,
   ): Promise<ActorRef<T>> {
     return this.defaultInstance.create<T>(actorname, base, options);
+  }
+  static onContactRemoved(listener: (contact: ActorId) => void): () => void {
+    return this.defaultInstance.onContactRemoved(listener);
   }
   static shutdown(
     target: ActorId | ActorRef<any>,

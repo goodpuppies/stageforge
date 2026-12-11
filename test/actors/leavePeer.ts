@@ -5,19 +5,33 @@ import type { ActorId } from "../../src/lib/types.ts";
 // Short keepalive so the test sees it act.
 PostMan.keepalive = { quietMs: 150, timeoutMs: 1_000, checkMs: 50 };
 
-const state = actorState({ name: "leavePeer", removed: [] as string[] });
+const state = actorState({
+  name: "leavePeer",
+  removed: [] as string[],
+  heard: [] as string[],
+});
 
-new PostMan(state, {
+const postman = new PostMan(state, {
   __INIT__: () => {},
   __CONTACTREMOVED__: (id: ActorId) => {
     state.removed.push(id);
   },
   CONTACTS: () => [...state.addressBook],
   REMOVED: () => state.removed,
-  SPAWN: async (payload: { owned: boolean }) =>
+  HEARD: () => state.heard,
+  OWN_CREATED: (on: boolean) => {
+    postman.ownsCreated = on;
+    return true;
+  },
+  // A URL object on purpose: `create` has to turn it into a string for the hub.
+  SPAWN: async (payload: { owned?: boolean }) =>
     String(
-      await PostMan.create("./leavePeer.ts", import.meta.url, {
-        owned: payload.owned,
-      }),
+      await PostMan.create(
+        new URL("./leavePeer.ts", import.meta.url),
+        undefined,
+        payload.owned === undefined ? undefined : { owned: payload.owned },
+      ),
     ),
 });
+
+postman.onContactRemoved((id) => state.heard.push(id));
