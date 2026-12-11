@@ -19,6 +19,7 @@ const postman = new PostMan(state, {
   CONTACTS: () => [...state.addressBook],
   REMOVED: () => state.removed,
   HEARD: () => state.heard,
+  FIND: async (name: string) => await PostMan.find(name),
   PING_LOCAL: (on: boolean) => {
     PostMan.keepalive = { ...PostMan.keepalive!, pingLocal: on };
     return true;

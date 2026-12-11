@@ -924,6 +924,14 @@ export class PostalService {
         this.detachProxy(payload);
       } else PostalService.actors.delete(payload);
     },
+    /**
+     * Local actors whose name is `payload` (ids are `name@…`), oldest first. For code that cannot
+     * be handed an id, such as a mod's actor looked up by the core.
+     */
+    FIND: (payload: string): ActorId[] =>
+      [...PostalService.actors].filter(([id, actor]) =>
+        actor.ownership !== "external" && id.startsWith(`${payload}@`)
+      ).map(([id]) => id),
     /** For the keepalive: whether an actor runs in this process, elsewhere, or is unknown here. */
     WHERE: (payload: ActorId): "local" | "remote" | "unknown" => {
       const actor = PostalService.actors.get(payload);

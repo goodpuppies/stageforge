@@ -491,6 +491,16 @@ export class PostMan {
     this.state.addressBook.delete(actorId);
   }
 
+  /** The newest local actor named `name` (its id is `name@…`), or null. */
+  async find(name: string): Promise<ActorId | null> {
+    const found = await this.PostMessage({
+      target: System,
+      type: "FIND",
+      payload: name,
+    }, true) as ActorId[];
+    return found.at(-1) ?? null;
+  }
+
   setTopic(topic: string, options?: { key?: string }) {
     this.PostMessage({
       target: System,
@@ -556,6 +566,9 @@ export class PostMan {
     options?: ActorCreateOptions,
   ): Promise<ActorRef<T>> {
     return this.defaultInstance.create<T>(actorname, base, options);
+  }
+  static find(name: string): Promise<ActorId | null> {
+    return this.defaultInstance.find(name);
   }
   static onContactRemoved(listener: (contact: ActorId) => void): () => void {
     return this.defaultInstance.onContactRemoved(listener);

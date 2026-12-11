@@ -159,3 +159,22 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  ...options,
+  name: "find looks up a local actor by name",
+  async fn() {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    const a = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    const b = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    try {
+      const found = await ask<string | null>(postal, a, "FIND", "leavePeer");
+      assert(found === b, `newest leavePeer is ${b}, got ${found}`);
+      const none = await ask<string | null>(postal, a, "FIND", "leave");
+      assert(none === null, `a name prefix is not a match: ${none}`);
+    } finally {
+      await postal.shutdownAll({ bestEffort: true });
+    }
+  },
+});
