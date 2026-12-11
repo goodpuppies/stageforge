@@ -1,0 +1,110 @@
+import { PostalService } from "../src/lib/PostalService.ts";
+import type { ActorId } from "../src/lib/types.ts";
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function eventually<T>(
+  read: () => Promise<T>,
+  ok: (value: T) => boolean,
+  what: string,
+  ms = 5_000,
+): Promise<T> {
+  const until = Date.now() + ms;
+  let value = await read();
+  while (!ok(value)) {
+    if (Date.now() > until) throw new Error(`${what}: last ${JSON.stringify(value)}`);
+    await sleep(25);
+    value = await read();
+  }
+  return value;
+}
+
+const options = { sanitizeResources: false, sanitizeOps: false };
+
+function ask<T>(postal: PostalService, target: ActorId, type: string, payload: unknown = null) {
+  return postal.PostMessage({ target, type, payload } as never, true) as Promise<T>;
+}
+
+Deno.test({
+  ...options,
+  name: "a stopped actor is removed from the addressbooks that had it",
+  async fn() {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    const watcher = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    const leaver = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    const bystander = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    try {
+      await ask(postal, watcher, "ADDCONTACT", leaver);
+      await postal.shutdown(leaver);
+      await eventually(
+        () => ask<string[]>(postal, watcher, "REMOVED"),
+        (removed) => removed.includes(leaver),
+        "watcher hears that the leaver left",
+      );
+      const contacts = await ask<string[]>(postal, watcher, "CONTACTS");
+      assert(!contacts.includes(leaver), "leaver should be out of the addressbook");
+      // An actor that never knew the leaver gets no hook call.
+      const other = await ask<string[]>(postal, bystander, "REMOVED");
+      assert(!other.includes(leaver), `bystander should not react: ${other}`);
+    } finally {
+      await postal.shutdownAll({ bestEffort: true });
+    }
+  },
+});
+
+Deno.test({
+  ...options,
+  name: "the keepalive removes a contact that is not there and keeps one that answers",
+  async fn() {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    const watcher = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    const alive = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    const ghost = "leavePeer@not-here" as ActorId;
+    try {
+      await ask(postal, watcher, "ADDCONTACT", [alive, ghost]);
+      await eventually(
+        () => ask<string[]>(postal, watcher, "REMOVED"),
+        (removed) => removed.includes(ghost),
+        "keepalive removes the ghost",
+      );
+      // Several keepalive rounds later the live contact is still there.
+      await sleep(600);
+      const contacts = await ask<string[]>(postal, watcher, "CONTACTS");
+      assert(contacts.includes(alive), `live contact should stay: ${contacts}`);
+      assert(!contacts.includes(ghost), `ghost should be gone: ${contacts}`);
+    } finally {
+      await postal.shutdownAll({ bestEffort: true });
+    }
+  },
+});
+
+Deno.test({
+  ...options,
+  name: "owned actors stop with their creator, survive its reload, and others do not stop",
+  async fn() {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    const owner = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    try {
+      const owned = await ask<ActorId>(postal, owner, "SPAWN", { owned: true });
+      const free = await ask<ActorId>(postal, owner, "SPAWN", { owned: false });
+      assert(PostalService.actors.get(owned)?.ownerActorId === owner, "owned child records its owner");
+      assert(!PostalService.actors.get(free)?.ownerActorId, "free child has no owner");
+
+      await postal.reload(owner);
+      assert(PostalService.actors.has(owned), "owned child survives the owner's reload");
+
+      await postal.shutdown(owner);
+      assert(!PostalService.actors.has(owned), "owned child stops with its owner");
+      assert(PostalService.actors.has(free), "free child keeps running");
+    } finally {
+      await postal.shutdownAll({ bestEffort: true });
+    }
+  },
+});

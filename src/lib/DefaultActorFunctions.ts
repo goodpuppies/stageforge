@@ -129,6 +129,7 @@ async function runShutdownHook(
     payload,
     InternalPostMan.state.id,
   );
+  postman.stopKeepalive();
   postman.transports.dispose();
   if (closeWorker && !postman.hosted) {
     // runFunctions posts the callback response after this function resolves.
@@ -312,20 +313,21 @@ export function createDefaultActorFunctions(postman: PostMan) {
       });
       return true;
     },
-    REMOVECONTACT: (payload: ActorId | ActorId[]) => {
+    /**
+     * A contact left: it stopped, its worker died, or it stopped answering the keepalive.
+     * Runs `__CONTACTREMOVED__(id)` for each contact that was in the addressbook.
+     */
+    REMOVECONTACT: async (payload: ActorId | ActorId[]) => {
       const InternalPostMan = postman;
-      const ids = Array.isArray(payload) ? payload : [payload];
-      for (const id of ids) {
-        if (typeof id === "string" && id) {
-          InternalPostMan.state.addressBook.delete(id);
-        }
-      }
+      await InternalPostMan.removeContacts(Array.isArray(payload) ? payload : [payload]);
       networkLog.debug("contact removed from addressbook on {actorId}", {
         actorId: InternalPostMan.state.id,
         addressBookSize: InternalPostMan.state.addressBook.size,
       });
       return true;
     },
+    /** Keepalive probe; any answer means the actor is there. */
+    PING: () => true,
     SET_LOG_LEVEL: (
       payload: { category?: string | string[]; level?: string; reset?: boolean } | null,
     ) => {

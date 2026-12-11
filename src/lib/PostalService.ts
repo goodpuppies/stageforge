@@ -82,6 +82,7 @@ interface custompayload {
   actorname: string;
   base?: string | URL;
   worker?: WorkerKind;
+  owned?: boolean;
 }
 
 interface ReloadPayload {
@@ -883,12 +884,13 @@ export class PostalService {
       });
       return true;
     },
-    CREATE: async (payload: custompayload) => {
+    CREATE: async (payload: custompayload, message: Message) => {
       const id = await this.add(
         payload.actorname,
         payload.base,
         undefined,
         payload.worker,
+        payload.owned ? { ownerActorId: message.address.fm as ActorId } : undefined,
       );
       postalLog.debug("created actor {actorId}", { actorId: id });
       return id;
@@ -1077,6 +1079,7 @@ export class PostalService {
     base?: string | URL,
     actorId?: ActorId,
     workerKind?: WorkerKind,
+    options?: { ownerActorId?: ActorId },
   ): Promise<ActorId> {
     postalLog.debug("creating actor {address}", { address, workerKind });
     // Resolve relative to Deno.cwd()
@@ -1105,11 +1108,16 @@ export class PostalService {
       rejectCreation = reject;
     });
     creationFailed.catch(() => {});
+    let createdId: ActorId | null = null;
     worker.onerror = (event) => {
       rejectCreation?.(
         new Error(`Actor ${address} failed while starting: ${event.message}`),
       );
       PostalService.onActorWorkerError?.(event, workerUrl);
+      // An error that reaches the host ends the worker: forget it and tell the others.
+      if (createdId && PostalService.actors.get(createdId)?.worker === worker) {
+        void this.forgetDeadWorker(createdId);
+      }
     };
     worker.onmessageerror = () =>
       PostalService.onActorWorkerError?.(
@@ -1171,7 +1179,9 @@ export class PostalService {
       workerUrl,
       createdAt: Date.now(),
       reloadCount: 0,
+      ...(options?.ownerActorId ? { ownerActorId: options.ownerActorId } : {}),
     });
+    createdId = id;
     // Also runs for the replacement a reload creates, which re-reads its graph.
     if (this.hot) void this.hot.track(id);
     return id;
@@ -1227,6 +1237,7 @@ export class PostalService {
       oldActor.base,
       actorId,
       oldActor.workerKind,
+      { ownerActorId: oldActor.ownerActorId },
     );
     if (loadedActorId !== actorId) {
       throw new Error(
@@ -1285,12 +1296,14 @@ export class PostalService {
       this.detachProxy(address);
       return;
     }
+    await this.shutdownOwnedChildren(address, options);
     if (actor.hostActorId) {
       await shutdownActor(this.lifecyclePost, address, options?.reason ?? "shutdown", {
         closeWorker: false, timeoutMs: options?.timeoutMs, bestEffort: options?.bestEffort,
       });
       await this.PostMessage({ target: actor.hostActorId, type: "FORGET_HOSTED", payload: { actorId: address } }, true);
       PostalService.actors.delete(address);
+      this.announceGone(address);
       return;
     }
     await this.shutdownHostedChildren(address, options);
@@ -1323,6 +1336,63 @@ export class PostalService {
     if (terminate || childProcess) {
       if (terminate) actor.ownerWorker?.terminate();
       PostalService.actors.delete(address);
+      this.announceGone(address);
+    }
+  }
+
+  /** Stops the actors `ownerActorId` created with `owned: true`, newest first. */
+  private async shutdownOwnedChildren(
+    ownerActorId: ActorId,
+    options?: ActorShutdownOptions,
+  ): Promise<void> {
+    const owned = [...PostalService.actors].filter(([, actor]) =>
+      actor.ownerActorId === ownerActorId
+    ).map(([id]) => id).reverse();
+    for (const id of owned) await this.shutdown(id, options);
+  }
+
+  /**
+   * Tells every local actor that `actorId` is gone (`REMOVECONTACT`). Actors that never had it
+   * in their addressbook ignore it. Remote peers find out through their keepalive.
+   */
+  private announceGone(actorId: ActorId): void {
+    for (const [other, actor] of PostalService.actors) {
+      if (other === actorId || actor.ownership === "external") continue;
+      try {
+        const sent = this.PostMessage({ target: other, type: "REMOVECONTACT", payload: actorId });
+        void Promise.resolve(sent).catch(() => {});
+      } catch {
+        // Its worker is going away too.
+      }
+    }
+  }
+
+  /**
+   * A local worker died without shutting down. Forget it and the identities it hosted, tell the
+   * others they are gone, and stop the actors they owned.
+   */
+  private async forgetDeadWorker(actorId: ActorId): Promise<void> {
+    const actor = PostalService.actors.get(actorId);
+    if (!actor) return;
+    postalLog.warning("actor {actorId} died; removing it", { actorId });
+    const gone = [actorId, ...[...PostalService.actors].filter(([, other]) =>
+      other.hostActorId === actorId
+    ).map(([id]) => id)];
+    for (const id of gone) PostalService.actors.delete(id);
+    try {
+      actor.worker.terminate();
+    } catch {
+      // Already ended.
+    }
+    for (const id of gone) this.announceGone(id);
+    for (const id of gone) {
+      await this.shutdownOwnedChildren(id, { reason: "owner died", bestEffort: true })
+        .catch((error) =>
+          postalLog.error("stopping actors owned by {actorId} failed: {error}", {
+            actorId: id,
+            error,
+          })
+        );
     }
   }
 

@@ -81,7 +81,26 @@ export function createActorRef<
 /** Alias matching stageforge 0.3.0's `createActorClient<T>`. */
 export const createActorClient = createActorRef;
 
+/**
+ * How often an actor checks that its contacts are still there. A contact it has not heard from
+ * for `quietMs` gets a `PING`; one that does not answer within `timeoutMs`, or that the hub
+ * no longer routes, is removed from the addressbook through the actor's `REMOVECONTACT`.
+ */
+export type KeepaliveOptions = {
+  quietMs: number;
+  timeoutMs: number;
+  checkMs: number;
+};
+
+class KeepaliveTimeout extends Error {}
+
 export class PostMan {
+  /** Keepalive timing for actors in this worker; `null` turns it off. Set before `new PostMan`. */
+  static keepalive: KeepaliveOptions | null = {
+    quietMs: 5 * 60_000,
+    timeoutMs: 30_000,
+    checkMs: 60_000,
+  };
   private static primary: PostMan | undefined;
   private static instances = new Map<ActorId, PostMan>();
   static worker: Worker = self as unknown as Worker;
@@ -102,6 +121,10 @@ export class PostMan {
   readonly ready: Promise<void>;
   private disposed = false;
   private initializing = false;
+  /** When each contact was last heard from, for the keepalive. */
+  private readonly lastHeard = new Map<ActorId, number>();
+  private readonly pinging = new Set<ActorId>();
+  private keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   private readonly outgoing = {
     postMessage: (message: Message, transfer: Transferable[] = []) => {
       const local = PostMan.instances.get(message.address.to as ActorId);
@@ -167,6 +190,103 @@ export class PostMan {
       this.ready = this.registerHosted();
     }
     PostMan.installWorkerErrorGuards(actorState.name);
+    this.ready.then(() => this.startKeepalive(), () => {});
+  }
+
+  private startKeepalive(): void {
+    const options = PostMan.keepalive;
+    if (!options || this.disposed || this.keepaliveTimer !== undefined) return;
+    this.keepaliveTimer = setInterval(() => this.checkContacts(), options.checkMs);
+    // The keepalive alone must not keep a worker or process alive.
+    if (typeof Deno !== "undefined") Deno.unrefTimer(this.keepaliveTimer as unknown as number);
+  }
+
+  /** @internal Stops the keepalive; called when this actor shuts down or is disposed. */
+  stopKeepalive(): void {
+    if (this.keepaliveTimer !== undefined) clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = undefined;
+  }
+
+  private checkContacts(): void {
+    const options = PostMan.keepalive;
+    if (!options || this.disposed) return;
+    const now = Date.now();
+    for (const contact of [...this.state.addressBook]) {
+      if (contact === this.id || this.pinging.has(contact)) continue;
+      const heard = this.lastHeard.get(contact);
+      if (heard === undefined) {
+        // Start the clock the first time the keepalive sees a contact.
+        this.lastHeard.set(contact, now);
+        continue;
+      }
+      if (now - heard < options.quietMs) continue;
+      this.pinging.add(contact);
+      void this.ping(contact, options.timeoutMs).then(async (alive) => {
+        this.pinging.delete(contact);
+        if (alive) {
+          this.lastHeard.set(contact, Date.now());
+          return;
+        }
+        if (this.disposed || !this.state.addressBook.has(contact)) return;
+        postmanLog.info("contact {contact} stopped answering; removing it from {actorId}", {
+          contact,
+          actorId: this.id,
+        });
+        // Through the actor's own REMOVECONTACT, so its cleanup runs as for a real leave.
+        try {
+          await this.functions.REMOVECONTACT?.(contact, {
+            address: { fm: this.id, to: this.id },
+            type: "REMOVECONTACT",
+            payload: contact,
+          });
+        } catch (error) {
+          postmanLog.error("REMOVECONTACT failed on {actorId}: {error}", {
+            actorId: this.id,
+            error,
+          });
+        }
+      });
+    }
+  }
+
+  /** True if `contact` answered, even with an error: only silence or "not routed" means gone. */
+  private async ping(contact: ActorId, timeoutMs: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.PostMessage({ target: contact, type: "PING", payload: null }, true),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new KeepaliveTimeout()), timeoutMs);
+        }),
+      ]);
+      return true;
+    } catch (error) {
+      if (error instanceof KeepaliveTimeout) return false;
+      const message = error instanceof Error ? error.message : String(error);
+      return !message.includes(`actor ${contact} not found`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * @internal Removes contacts from the addressbook and runs `__CONTACTREMOVED__` for each one
+   * that was there. The default `REMOVECONTACT` handler calls this.
+   */
+  async removeContacts(contacts: ActorId[]): Promise<void> {
+    for (const contact of contacts) {
+      if (typeof contact !== "string" || !contact) continue;
+      this.lastHeard.delete(contact);
+      if (!this.state.addressBook.delete(contact)) continue;
+      try {
+        await this.functions.__CONTACTREMOVED__?.(contact, this.id);
+      } catch (error) {
+        postmanLog.error("__CONTACTREMOVED__ failed on {actorId}: {error}", {
+          actorId: this.id,
+          error,
+        });
+      }
+    }
   }
 
   private async registerHosted(): Promise<void> {
@@ -200,6 +320,8 @@ export class PostMan {
 
   private async dispatch(message: Message): Promise<void> {
     if (this.disposed) return;
+    const from = message.address.fm as ActorId;
+    if (this.state.addressBook.has(from)) this.lastHeard.set(from, Date.now());
     const init = message.type.split(":")[0] === "INIT";
     if (init) {
       if (this.hosted || this.initializing) {
@@ -226,6 +348,7 @@ export class PostMan {
   forgetHosted(actorId: ActorId): boolean {
     const actor = PostMan.instances.get(actorId);
     if (!actor?.hosted) return false;
+    actor.stopKeepalive();
     actor.disposed = true;
     PostMan.instances.delete(actorId);
     return true;
@@ -274,11 +397,13 @@ export class PostMan {
       actorname: tsfile | URL;
       base?: tsfile | URL;
       worker?: string;
+      owned?: boolean;
     }
     const payload: payload = {
       actorname,
       ...(base ? { base } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
+      ...(options?.owned ? { owned: true } : {}),
     };
     const result = await this.PostMessage({
       target: System,

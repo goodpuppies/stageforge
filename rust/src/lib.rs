@@ -206,6 +206,8 @@ impl Actor {
         let mut should_exit = false;
         let result: Result<Value, String> = match base_type {
             "INIT" => Ok(Value::Bool(true)),
+            // Keepalive probe from TypeScript actors.
+            "PING" => Ok(Value::Bool(true)),
             "ADDCONTACT" => {
                 match &msg.payload {
                     Value::String(id) => {

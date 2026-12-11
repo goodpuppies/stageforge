@@ -124,6 +124,11 @@ export type WorkerKind = string;
 
 export type ActorCreateOptions = {
   worker?: WorkerKind;
+  /**
+   * Stop the new actor when its creator stops or its worker dies. A hot reload of the creator
+   * keeps it. Without this, created actors live until they are shut down themselves.
+   */
+  owned?: boolean;
 };
 
 // BaseMessage interface
@@ -178,6 +183,8 @@ export type GenericActorFunctions = {
 
 // Actor interface to represent an actor in the system
 export interface ActorW {
+  /** The actor that created this one with `owned: true`; it stops when that actor stops. */
+  ownerActorId?: ActorId;
   /** Identity sharing the local host actor worker. */
   hostActorId?: ActorId;
   /** Owned actor behind a local debug proxy route, if different from worker. */
