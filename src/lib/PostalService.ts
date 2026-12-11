@@ -924,6 +924,12 @@ export class PostalService {
         this.detachProxy(payload);
       } else PostalService.actors.delete(payload);
     },
+    /** For the keepalive: whether an actor runs in this process, elsewhere, or is unknown here. */
+    WHERE: (payload: ActorId): "local" | "remote" | "unknown" => {
+      const actor = PostalService.actors.get(payload);
+      if (!actor) return "unknown";
+      return actor.ownership === "external" ? "remote" : "local";
+    },
     SHUTDOWN_ACTOR: async (
       payload: { actorId: ActorId; options?: ActorShutdownOptions },
     ) => {

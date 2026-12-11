@@ -19,6 +19,16 @@ const postman = new PostMan(state, {
   CONTACTS: () => [...state.addressBook],
   REMOVED: () => state.removed,
   HEARD: () => state.heard,
+  PING_LOCAL: (on: boolean) => {
+    PostMan.keepalive = { ...PostMan.keepalive!, pingLocal: on };
+    return true;
+  },
+  /** Blocks this worker, like a long GC pause. */
+  BLOCK: (ms: number) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until) { /* busy */ }
+    return true;
+  },
   OWN_CREATED: (on: boolean) => {
     postman.ownsCreated = on;
     return true;

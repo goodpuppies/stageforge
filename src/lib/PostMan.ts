@@ -85,11 +85,15 @@ export const createActorClient = createActorRef;
  * How often an actor checks that its contacts are still there. A contact it has not heard from
  * for `quietMs` gets a `PING`; one that does not answer within `timeoutMs`, or that the hub
  * no longer routes, is removed from the addressbook through the actor's `REMOVECONTACT`.
+ *
+ * Contacts in this process are skipped unless `pingLocal` is set: the hub already reports their
+ * stops and crashes, and a busy worker (a long GC pause) could miss the timeout.
  */
 export type KeepaliveOptions = {
   quietMs: number;
   timeoutMs: number;
   checkMs: number;
+  pingLocal?: boolean;
 };
 
 class KeepaliveTimeout extends Error {}
@@ -124,6 +128,8 @@ export class PostMan {
   /** When each contact was last heard from, for the keepalive. */
   private readonly lastHeard = new Map<ActorId, number>();
   private readonly pinging = new Set<ActorId>();
+  /** The hub's answer to `WHERE` for each contact: local or remote does not change. */
+  private readonly whereCache = new Map<ActorId, "local" | "remote">();
   private keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   private readonly contactRemovedListeners = new Set<(contact: ActorId) => void>();
   /** Actors this one creates stop when it stops, unless `create` says `owned: false`. */
@@ -224,7 +230,7 @@ export class PostMan {
       }
       if (now - heard < options.quietMs) continue;
       this.pinging.add(contact);
-      void this.ping(contact, options.timeoutMs).then(async (alive) => {
+      void this.keepaliveProbe(contact, options).then(async (alive) => {
         this.pinging.delete(contact);
         if (alive) {
           this.lastHeard.set(contact, Date.now());
@@ -250,6 +256,26 @@ export class PostMan {
         }
       });
     }
+  }
+
+  /** Pings `contact`, unless it is in this process and `pingLocal` is off (then true). */
+  private async keepaliveProbe(contact: ActorId, options: KeepaliveOptions): Promise<boolean> {
+    if (!options.pingLocal) {
+      let where = this.whereCache.get(contact);
+      if (where === undefined) {
+        const answer = await this.PostMessage({
+          target: System,
+          type: "WHERE",
+          payload: contact,
+        }, true).catch(() => null) as "local" | "remote" | "unknown" | null;
+        if (answer === "local" || answer === "remote") {
+          where = answer;
+          this.whereCache.set(contact, answer);
+        }
+      }
+      if (where === "local") return true;
+    }
+    return await this.ping(contact, options.timeoutMs);
   }
 
   /** True if `contact` answered, even with an error: only silence or "not routed" means gone. */
@@ -290,6 +316,7 @@ export class PostMan {
     for (const contact of contacts) {
       if (typeof contact !== "string" || !contact) continue;
       this.lastHeard.delete(contact);
+      this.whereCache.delete(contact);
       if (!this.state.addressBook.delete(contact)) continue;
       for (const listener of [...this.contactRemovedListeners]) {
         try {

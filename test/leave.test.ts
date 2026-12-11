@@ -88,6 +88,35 @@ Deno.test({
 
 Deno.test({
   ...options,
+  name: "a blocked local contact is kept unless pingLocal is on",
+  async fn() {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    const watcher = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    const busy = await postal.add("./actors/leavePeer.ts", import.meta.url);
+    try {
+      await ask(postal, watcher, "ADDCONTACT", busy);
+      postal.PostMessage({ target: busy, type: "BLOCK", payload: 1_800 } as never);
+      await sleep(1_600);
+      let contacts = await ask<string[]>(postal, watcher, "CONTACTS");
+      assert(contacts.includes(busy), `local contact is not pinged by default: ${contacts}`);
+
+      await ask(postal, watcher, "PING_LOCAL", true);
+      await sleep(300);
+      postal.PostMessage({ target: busy, type: "BLOCK", payload: 1_800 } as never);
+      contacts = await eventually(
+        () => ask<string[]>(postal, watcher, "CONTACTS"),
+        (c) => !c.includes(busy),
+        "with pingLocal a blocked local contact misses the timeout",
+      );
+    } finally {
+      await postal.shutdownAll({ bestEffort: true });
+    }
+  },
+});
+
+Deno.test({
+  ...options,
   name: "owned actors stop with their creator, survive its reload, and others do not stop",
   async fn() {
     PostalService.actors.clear();
