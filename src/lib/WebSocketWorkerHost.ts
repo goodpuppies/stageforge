@@ -13,13 +13,16 @@ function argument(name: string): string {
   return value;
 }
 
-// Ctrl-C in a terminal signals the whole foreground process group. The parent owns this child's
-// teardown (it shuts the actor down, then closes the socket, and `onclose` exits), so the child
-// ignores the terminal's SIGINT instead of dying before the parent can shut it down in order.
-try {
-  Deno.addSignalListener("SIGINT", () => {});
-} catch {
-  // Not every platform delivers SIGINT to child processes this way.
+// The parent owns this child's teardown: it shuts the actor down in order, then closes the socket,
+// and `onclose` exits. Ctrl-C in a terminal and systemd stopping a unit signal every process at
+// once, so the child ignores those instead of dying under the parent. It cannot outlive the
+// parent, whose end closes the socket too.
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  try {
+    Deno.addSignalListener(signal, () => {});
+  } catch {
+    // Not every platform has it.
+  }
 }
 
 const socketUrl = argument("socket");

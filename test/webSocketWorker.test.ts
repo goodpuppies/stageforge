@@ -80,3 +80,35 @@ Deno.test("IPCWorker hosts a Stageforge actor in another process", async () => {
   );
   PostalService.actors.clear();
 });
+
+Deno.test({
+  name: "a stop signal to the whole group leaves an IPCWorker child to its parent",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    PostalService.actors.clear();
+    const postal = new PostalService();
+    postal.registerWorker("process", IPCWorker);
+    const start = () =>
+      timeout(
+        postal.add("./actors/processEcho.ts", import.meta.url, undefined, "process"),
+        15_000,
+      );
+    const pidOf = (target: Awaited<ReturnType<typeof start>>) =>
+      timeout(
+        postal.PostMessage({ target, type: "PROCESSID", payload: null }, true),
+        5_000,
+      ) as Promise<number>;
+
+    const actorId = await start();
+    const worker = PostalService.actors.get(actorId)!.worker as IPCWorker;
+    const pid = await pidOf(actorId);
+    Deno.kill(pid, "SIGTERM");
+    Deno.kill(pid, "SIGINT");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert(await pidOf(actorId) === pid, "the child should still answer");
+
+    await postal.shutdown(actorId);
+    const status = await timeout(worker.finished, 1_500);
+    assert(status.code === 0, `an orderly end, not ${status.code} (${status.signal})`);
+  },
+});

@@ -165,7 +165,8 @@ export class IPCWorker extends EventTarget implements Worker {
     void this.transport.close();
     this.fallbackKillTimer = setTimeout(() => {
       try {
-        this.child.kill("SIGTERM");
+        // It ignores SIGTERM (`WebSocketWorkerHost`), and did not end when its socket closed.
+        this.child.kill("SIGKILL");
       } catch {
         // The process already exited.
       }
