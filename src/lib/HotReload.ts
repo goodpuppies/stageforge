@@ -12,8 +12,11 @@
  *    actor's `__HOTPATCHED__` runs afterwards;
  * 4. when a patch is refused (top-level code or `__INIT__` changed, or V8 blocks it), reloads
  *    the actor instead (`PostalService.reload`: snapshot, shutdown, recreate with the same id,
- *    restore). Only actors defining `__SNAPSHOT__` reload; the others, and refused patches to
- *    the main process, are reported as needing a restart.
+ *    restore) if it defines `__SNAPSHOT__`, or else asks it to have itself replaced
+ *    (`__HOTREPLACE__`: its owner stops it and makes a new one). Actors with neither, and
+ *    refused patches to the main process, are reported as needing a restart.
+ *
+ * Files whose check or emit failed stay pending: the save that fixes them applies them too.
  */
 import { getLogger } from "@logtape/logtape";
 
@@ -65,6 +68,8 @@ export class HotReload {
   private watcher: Deno.FsWatcher | null = null;
   private watchedDirs = new Set<string>();
   private pending = new Set<string>();
+  /** Saved, but not applied: their check or emit failed. They go with the next save. */
+  private held = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running: Promise<void> | null = null;
   private stopped = false;
@@ -183,7 +188,8 @@ export class HotReload {
   }
 
   private async flush(): Promise<void> {
-    const changed = [...this.pending];
+    const changed = [...new Set([...this.held, ...this.pending])];
+    this.held.clear();
     this.pending.clear();
     const names = changed.map((f) => f.split(/[\\/]/).pop()).join(", ");
     const actors = this.postal.localActors();
@@ -196,7 +202,10 @@ export class HotReload {
       .reverse();
     const mainChanged = changed.filter((f) => this.mainFiles.has(f));
     if (!affected.length && !mainChanged.length) return this.rewatch();
-    if (this.check && !(await this.passesCheck(names))) return this.rewatch();
+    if (this.check && !(await this.passesCheck(names))) {
+      this.held = new Set(changed);
+      return this.rewatch();
+    }
 
     // Emit once per file; a file that does not emit does not parse, and nothing changes.
     const relevant = changed.filter((f) =>
@@ -216,6 +225,7 @@ export class HotReload {
             error instanceof Error ? error.message : error
           }`,
         );
+        this.held = new Set(changed);
         return this.rewatch();
       }
     }
@@ -229,6 +239,7 @@ export class HotReload {
       const result = await applyPatches(modulesOf(mainChanged));
       this.report(names, "main process", result, "restart to apply");
     }
+    const replace: [ActorId, PatchResult][] = [];
     for (const id of affected) {
       if (this.stopped) return;
       const files = changed.filter((f) => this.graphs.get(id)!.files.has(f));
@@ -237,7 +248,12 @@ export class HotReload {
         this.report(names, id, result);
         continue;
       }
-      if (!(await this.reloadable(id))) {
+      const hooks = await this.hooks(id);
+      if (!hooks?.snapshot && hooks?.replace) {
+        replace.push([id, result]);
+        continue;
+      }
+      if (!hooks?.snapshot) {
         this.report(names, id, result, "has no __SNAPSHOT__; restart to apply");
         continue;
       }
@@ -262,6 +278,13 @@ export class HotReload {
           }`,
         );
       }
+    }
+    // Last: reloading its owner may have replaced it already.
+    for (const [id, result] of replace) {
+      if (this.stopped) return;
+      if (!this.postal.localActors().has(id)) continue;
+      this.postal.PostMessage({ target: id, type: "__HOTREPLACE__", payload: null });
+      this.log(`[hot] ${names}: replaced ${id} (${result.detail ?? result.status})`);
     }
     this.rewatch();
   }
@@ -343,19 +366,20 @@ export class HotReload {
     return false;
   }
 
-  private async reloadable(id: ActorId): Promise<boolean> {
+  private async hooks(
+    id: ActorId,
+  ): Promise<{ snapshot?: boolean; replace?: boolean } | null> {
     try {
-      const info = await Promise.race([
+      return await Promise.race([
         this.postal.PostMessage(
           { target: id, type: "HOTINFO", payload: null },
           true,
         ),
         new Promise((resolve) => setTimeout(() => resolve(null), 2_000)),
-      ]) as { snapshot?: boolean } | null;
-      return info?.snapshot === true;
+      ]) as { snapshot?: boolean; replace?: boolean } | null;
     } catch {
       // A worker built before HOTINFO existed does not know the message.
-      return false;
+      return null;
     }
   }
 }

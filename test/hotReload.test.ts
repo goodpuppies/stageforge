@@ -184,9 +184,15 @@ Deno.test("hot reload waits for the check command to pass", async () => {
       `blocked: ${JSON.stringify(blocked)}`,
     );
 
-    // Check passes on the next change.
+    // Check passes on the next change, here to a file no actor has loaded yet: the change that
+    // failed goes with it.
+    await Deno.writeTextFile(helper, `export { VERSION } from "./added.ts";\n`);
+    await until(
+      () => lines.filter((l) => l.includes("failed")).length === 2,
+      "second check failure",
+    );
     await Deno.writeTextFile(`${dir}/check`, "ok");
-    await Deno.writeTextFile(helper, `export const VERSION = "v3";\n`);
+    await Deno.writeTextFile(`${dir}/added.ts`, `export const VERSION = "v3";\n`);
     await until(
       () => lines.some((l) => l.includes(`reloaded ${counter}`)),
       "reload after check passes",
@@ -279,6 +285,79 @@ Deno.test("hot reload patches function changes in place", async () => {
       `says why: ${lines.join(" | ")}`,
     );
     assert(await call(actor, "CALL") === "v2 3", "old code still runs");
+  } finally {
+    hot?.stop();
+    await postal.shutdownAll({ bestEffort: true, timeoutMs: 2_000 });
+    PostalService.actors.clear();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+// An owner that makes its child anew when hot reload asks the child to be replaced.
+const owner = (childUrl: string) => `
+import { actorState, PostMan } from "${mod}";
+const state = actorState({ name: "hotOwner", child: null });
+const make = async () => state.child = String(await PostMan.create("${childUrl}"));
+new PostMan(state, {
+  __INIT__: () => {},
+  MAKE: make,
+  CHILD: () => state.child,
+  REPLACE: async () => {
+    const old = state.child;
+    await PostMan.shutdown(old);
+    await make();
+  },
+});
+`;
+const replaceable = `
+import { actorState, PostMan } from "${mod}";
+import { VERSION } from "./helper.ts";
+const state = actorState({ name: "hotChild", owner: null });
+new PostMan(state, {
+  __INIT__: () => {},
+  OWNER: (id) => { state.owner = id; },
+  VERSION: () => VERSION,
+  __HOTREPLACE__: () => PostMan.PostMessage({ target: state.owner, type: "REPLACE", payload: null }),
+});
+`;
+
+Deno.test("hot reload has an actor with __HOTREPLACE__ replaced by its owner", async () => {
+  const dir = await Deno.makeTempDir({
+    dir: new URL(".", import.meta.url).pathname,
+    prefix: "hot-",
+  });
+  const helper = `${dir}/helper.ts`;
+  await Deno.writeTextFile(helper, `export const VERSION = "v1";\n`);
+  await Deno.writeTextFile(`${dir}/child.ts`, replaceable);
+  await Deno.writeTextFile(`${dir}/owner.ts`, owner(`file://${dir}/child.ts`));
+
+  PostalService.actors.clear();
+  const postal = new PostalService();
+  const lines: string[] = [];
+  const call = (target: ActorId, type: string, payload: unknown = null) =>
+    postal.PostMessage({ target, type, payload }, true) as Promise<unknown>;
+  let hot: Awaited<ReturnType<PostalService["enableHotReload"]>> | null = null;
+  try {
+    const ownerId = await postal.add(`file://${dir}/owner.ts`);
+    const first = await call(ownerId, "MAKE") as ActorId;
+    await call(first, "OWNER", ownerId);
+    hot = await postal.enableHotReload({
+      log: (line) => lines.push(line),
+      debounceMs: 50,
+    });
+    assert(await call(first, "VERSION") === "v1", "v1 first");
+
+    await Deno.writeTextFile(helper, `export const VERSION = "v2";\n`);
+    await until(
+      () => lines.some((l) => l.includes(`replaced ${first}`)),
+      `replacement: ${lines.join(" | ")}`,
+    );
+    let second = first;
+    await until(() => {
+      void call(ownerId, "CHILD").then((id) => second = id as ActorId);
+      return second !== first;
+    }, "the new child");
+    assert(await call(second, "VERSION") === "v2", "the new child runs the new code");
   } finally {
     hot?.stop();
     await postal.shutdownAll({ bestEffort: true, timeoutMs: 2_000 });

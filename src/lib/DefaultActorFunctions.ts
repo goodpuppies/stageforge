@@ -243,6 +243,7 @@ export function createDefaultActorFunctions(postman: PostMan) {
       return {
         snapshot: typeof InternalPostMan.functions.__SNAPSHOT__ === "function",
         restore: typeof InternalPostMan.functions.__RESTORE__ === "function",
+        replace: typeof InternalPostMan.functions.__HOTREPLACE__ === "function",
       };
     },
     /**

@@ -169,5 +169,6 @@ closures run the new code from their next call, and the actor's `__HOTPATCHED__`
 A patch is refused when it changes the module's top-level code (imports, exports, constants,
 the handler object) or `__INIT__`, since those already ran, or when V8 blocks it. The actor
 then reloads instead (snapshot, shutdown, recreate with the same id, restore) if it defines
-`__SNAPSHOT__`; otherwise, like a refused patch to the main process, it is reported as needing
-a restart.
+`__SNAPSHOT__`. An actor that its owner can make anew defines `__HOTREPLACE__` instead, which asks
+the owner to do so. Otherwise, like a refused patch to the main process, it is reported as needing
+a restart. Files whose check failed are applied with the save that makes it pass.
