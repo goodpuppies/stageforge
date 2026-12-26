@@ -6,6 +6,9 @@
 //! - High-rate / bulk media (DMA-BUFs, RTP, WebTransport) should use dedicated transports,
 //!   not the actor control channel.
 
+mod parent;
+pub use parent::{exit_with_parent, PARENT_PID_ENV};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
