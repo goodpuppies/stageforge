@@ -1,3 +1,4 @@
+import { type ActorSource, writeActorSource } from "./ActorSource.ts";
 import { Signal } from "./Signal.ts";
 import {
   type ActorId,
@@ -885,9 +886,10 @@ export class PostalService {
       return true;
     },
     CREATE: async (payload: custompayload, message: Message) => {
+      const source = (payload as { source?: ActorSource }).source;
       const id = await this.add(
-        payload.actorname,
-        payload.base,
+        source ? await writeActorSource(source, await this.sourceRoot()) : payload.actorname,
+        source ? undefined : payload.base,
         undefined,
         payload.worker,
         payload.owned ? { ownerActorId: message.address.fm as ActorId } : undefined,
@@ -903,6 +905,12 @@ export class PostalService {
       inspectActors(PostalService.actors),
     RELOAD: async (payload: ReloadPayload): Promise<ActorInspectInfo> => {
       return await this.reload(payload.actorId);
+    },
+    REPLACE: async (
+      payload: { actorId: ActorId; module?: string; source?: ActorSource },
+    ): Promise<true> => {
+      await this.replace(payload.actorId, payload.source ?? payload.module!);
+      return true;
     },
     REBOOT: async (payload: RebootPayload | null): Promise<RootActorConfig> => {
       return await this.reboot(payload ?? null);
@@ -1227,7 +1235,31 @@ export class PostalService {
     );
   }
 
+  /** Where actors created from source are written; a temporary folder unless set. */
+  actorSourceRoot: string | null = null;
+
+  private async sourceRoot(): Promise<string> {
+    return this.actorSourceRoot ??= await Deno.makeTempDir({ prefix: "stageforge-actors-" });
+  }
+
+  /**
+   * Swaps a local actor to another module under the same id: `__SNAPSHOT__`, shutdown, the new
+   * module, `__RESTORE__`. If the new module does not start, or its `__RESTORE__` throws, the old
+   * one is started again with the same snapshot and this rejects with the reason.
+   */
+  async replace(actorId: ActorId, module: string | ActorSource): Promise<ActorInspectInfo> {
+    const next = typeof module === "string"
+      ? module
+      : await writeActorSource(module, await this.sourceRoot());
+    return await this.swap(actorId, next);
+  }
+
   async reload(actorId: ActorId): Promise<ActorInspectInfo> {
+    return await this.swap(actorId, null);
+  }
+
+  /** {@link reload} (`module` null), or {@link replace} with rollback. */
+  private async swap(actorId: ActorId, module: string | null): Promise<ActorInspectInfo> {
     const oldActor = PostalService.actors.get(actorId);
     if (oldActor?.hostActorId) throw new Error(`Reload the host of ${actorId}: ${oldActor.hostActorId}`);
     if (oldActor?.ownership === "external") {
@@ -1246,23 +1278,43 @@ export class PostalService {
     oldActor.worker.terminate();
     oldActor.ownerWorker?.terminate();
     PostalService.actors.delete(actorId);
-    const loadedActorId = await this.add(
-      oldActor.actorname,
-      oldActor.base,
-      actorId,
-      oldActor.workerKind,
-      { ownerActorId: oldActor.ownerActorId },
-    );
-    if (loadedActorId !== actorId) {
-      throw new Error(
-        `Reloaded actor returned unexpected id ${loadedActorId}; expected ${actorId}`,
-      );
+    const start = async (actorname: string, base?: string | URL) => {
+      const loadedActorId = await this.add(actorname, base, actorId, oldActor.workerKind, {
+        ownerActorId: oldActor.ownerActorId,
+      });
+      if (loadedActorId !== actorId) {
+        throw new Error(
+          `Reloaded actor returned unexpected id ${loadedActorId}; expected ${actorId}`,
+        );
+      }
+    };
+    if (module === null) {
+      await start(oldActor.actorname, oldActor.base);
+      await restoreActor(this.lifecyclePost, actorId, snapshot);
+    } else {
+      try {
+        await start(module);
+        await restoreActor(this.lifecyclePost, actorId, snapshot, { strict: true });
+      } catch (error) {
+        const failed = PostalService.actors.get(actorId);
+        if (failed) {
+          await this.shutdownHostedChildren(actorId, { bestEffort: true, reason: "rollback" });
+          await shutdownActor(this.lifecyclePost, actorId, "rollback", { bestEffort: true });
+          failed.worker.terminate();
+          PostalService.actors.delete(actorId);
+        }
+        await start(oldActor.actorname, oldActor.base);
+        await restoreActor(this.lifecyclePost, actorId, snapshot);
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`the previous version of ${actorId} is running again: ${reason}`, {
+          cause: error,
+        });
+      }
     }
     const nextActor = PostalService.actors.get(actorId)!;
     nextActor.createdAt = oldActor.createdAt;
     nextActor.reloadedAt = Date.now();
     nextActor.reloadCount = (oldActor.reloadCount ?? 0) + 1;
-    await restoreActor(this.lifecyclePost, actorId, snapshot);
     return inspectActors(PostalService.actors).find((actor) =>
       actor.actorId === actorId
     )!;

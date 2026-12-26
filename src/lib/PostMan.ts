@@ -1,3 +1,4 @@
+import { type ActorSource, isActorSource } from "./ActorSource.ts";
 import {
   type ActorCreateOptions,
   type ActorId,
@@ -438,20 +439,27 @@ export class PostMan {
   }
 
   async create<T extends GenericActorFunctions = GenericActorFunctions>(
-    actorname: tsfile | URL,
+    actorname: tsfile | URL | ActorSource,
     base?: tsfile | URL,
     options?: ActorCreateOptions,
   ): Promise<ActorRef<T>> {
     //console.log("create", actorname)
     interface payload {
       actorname: tsfile | URL;
+      source?: ActorSource;
       base?: tsfile | URL;
       worker?: string;
       owned?: boolean;
     }
+    const source = isActorSource(actorname) ? actorname : null;
     // URL objects do not survive the copy to the hub.
     const payload: payload = {
-      actorname: (actorname instanceof URL ? actorname.href : actorname) as tsfile,
+      actorname: (source
+        ? source.entry
+        : actorname instanceof URL
+        ? actorname.href
+        : actorname) as tsfile,
+      ...(source ? { source } : {}),
       ...(base ? { base: (base instanceof URL ? base.href : base) as tsfile } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
       ...((options?.owned ?? this.ownsCreated) ? { owned: true } : {}),
@@ -464,7 +472,7 @@ export class PostMan {
     routeLog.trace("postman-create-result {actorname} -> {result}", {
       event: "postman-create-result",
       requester: this.state.id,
-      actorname,
+      actorname: payload.actorname,
       base,
       worker: options?.worker,
       result,
@@ -472,6 +480,26 @@ export class PostMan {
 
     this.state.addressBook.add(result);
     return createActorRef<T>(result, this);
+  }
+
+  /**
+   * Runs another version of a local actor under the same id (see `PostalService.replace`). Rejects
+   * with the reason, the old version running again, when the new one does not start.
+   */
+  async replace(
+    target: ActorId | ActorRef<any>,
+    module: tsfile | URL | ActorSource,
+  ): Promise<void> {
+    await this.PostMessage({
+      target: System,
+      type: "REPLACE",
+      payload: {
+        actorId: resolveActorId(target),
+        ...(isActorSource(module)
+          ? { source: module }
+          : { module: module instanceof URL ? module.href : module }),
+      },
+    }, true);
   }
 
   /** Shuts an actor down through the PostalService (see `PostalService.shutdown`). */
@@ -561,11 +589,17 @@ export class PostMan {
     return PostMessage(message as any, cb, this);
   }
   static create<T extends GenericActorFunctions = GenericActorFunctions>(
-    actorname: tsfile | URL,
+    actorname: tsfile | URL | ActorSource,
     base?: tsfile | URL,
     options?: ActorCreateOptions,
   ): Promise<ActorRef<T>> {
     return this.defaultInstance.create<T>(actorname, base, options);
+  }
+  static replace(
+    target: ActorId | ActorRef<any>,
+    module: tsfile | URL | ActorSource,
+  ): Promise<void> {
+    return this.defaultInstance.replace(target, module);
   }
   static find(name: string): Promise<ActorId | null> {
     return this.defaultInstance.find(name);

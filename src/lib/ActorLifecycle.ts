@@ -142,6 +142,8 @@ export async function restoreActor(
   post: Post,
   actorId: ActorId,
   snapshot: unknown,
+  /** Rejects when the hook fails, instead of only logging it. */
+  options?: { strict?: boolean },
 ): Promise<void> {
   if (snapshot == null) return;
   try {
@@ -150,6 +152,7 @@ export async function restoreActor(
       timeout(`RESTORE timed out for ${actorId}`, RESTORE_TIMEOUT_MS),
     ]);
   } catch (error) {
+    if (options?.strict) throw error;
     log.warning("restore hook failed for {actorId}: {error}", { actorId, error });
   }
 }
