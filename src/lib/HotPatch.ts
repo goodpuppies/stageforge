@@ -138,10 +138,16 @@ export async function applyPatches(
   const { Session } = await import("node:inspector");
   const session = new Session();
   const scripts = new Map<string, string>();
+  const scriptsByBase = new Map<string, string>();
+  const stripQuery = (u: string) => {
+    const q = u.indexOf("?");
+    return q >= 0 ? u.slice(0, q) : u;
+  };
   session.on(
     "Debugger.scriptParsed",
     (message: { params: { url: string; scriptId: string } }) => {
       scripts.set(message.params.url, message.params.scriptId);
+      scriptsByBase.set(stripQuery(message.params.url), message.params.scriptId);
     },
   );
   session.connect();
@@ -164,7 +170,7 @@ export async function applyPatches(
     const functions = new Set<string>();
     let loaded = 0;
     for (const module of modules) {
-      const scriptId = scripts.get(module.url);
+      const scriptId = scripts.get(module.url) ?? scriptsByBase.get(stripQuery(module.url));
       if (!scriptId) continue;
       loaded++;
       const { scriptSource } = await post("Debugger.getScriptSource", {
