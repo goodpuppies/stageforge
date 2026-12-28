@@ -156,6 +156,46 @@ so a connection never relays. Remote actors are reached from actors, not from th
 JSON carriers keep BigInts, `Uint8Array`s and `ArrayBuffer`s (bytes as base64) but no transfers.
 Better paths are negotiated between the actors afterwards (`Transport.open`), never advertised.
 
+## Shared state (experimental)
+
+State that several actors have the same of, on one machine or many. One of them owns it; the others
+have a copy, and ask the owner to change it. Actor messages may get lost, so this confirms and resends.
+
+```ts
+import { type ActorId, actorState, PostMan, sharedState } from "@goodpuppies/stageforge";
+
+const shared = sharedState({ points: 0, color: "pink" }, {
+  actions: { add: (state, by: number) => ({ points: state.points + by }) },
+  events: { cheer: ({ loud }: { loud: boolean }, who) => console.log(who.name, loud) },
+  allow: ({ keys }, who) => who.owner || !keys.includes("color"),
+});
+
+new PostMan(actorState({ name: "score", shared }), {
+  START: ({ owner }: { owner: ActorId | null }) => shared.start({ owner, name: "Ann" }), // null: this one.
+});
+```
+
+`PostMan` finds it in the actor's state. It handles its messages, keeps it over a hot reload (the actor's
+own `__SNAPSHOT__` is only for the rest), and says goodbye when the actor stops. An actor can have
+several, told apart by the name of their field.
+
+| | |
+| --- | --- |
+| `shared.get()`, `shared.subscribe(listener)` | The state, which is the same object until it changes |
+| `shared.set({ color: "gold" })` | Changes fields. Shows here at once; the last one the owner hears wins |
+| `shared.do.add(2)` | Runs an action, for changes that depend on the old value. Counts exactly once |
+| `shared.live({ x })` | For what moves every frame: sent once, never confirmed, and made a change when it stops |
+| `shared.send.cheer({ loud: true })` | An event: runs once for everyone, or gets lost |
+| `shared.people`, `me`, `isOwner`, `quietFor(id)` | Who has it, and how long the owner has not heard from one |
+| `shared.now()` | The owner's clock, for "began 12 s ago" |
+| `shared.whenReady()`, `connected`, `settled()` | A copy has the state; hears the owner; has had its answers |
+
+An action runs on the side that asks and again at the owner, so it must only use what it is given. A copy
+may skip versions: it goes straight to the newest. The state is plain JSON, 64 KB at most, sent whole on
+each change. A copy goes on when the owner comes back, and there is no new owner when it does not.
+
+`SHARED_STATE_RUNS=3000 deno test -A test/sharedState.test.ts` runs more of its simulated bad networks.
+
 ## Hot reload
 
 `await postal.enableHotReload({ check: ["deno", "task", "check"] })` watches the module graph

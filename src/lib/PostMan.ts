@@ -15,6 +15,7 @@ import {
   System,
   type tsfile,
 } from "./types.ts";
+import { type SharedMessage, SharedState } from "./SharedState.ts";
 import type { ActorShutdownOptions } from "./ActorLifecycle.ts";
 import { createDefaultActorFunctions } from "./DefaultActorFunctions.ts";
 import { PostMessage, runFunctions } from "./shared.ts";
@@ -97,6 +98,9 @@ export type KeepaliveOptions = {
   pingLocal?: boolean;
 };
 
+// deno-lint-ignore no-explicit-any
+type AnySharedState = SharedState<any, any, any>;
+
 class KeepaliveTimeout extends Error {}
 
 export class PostMan {
@@ -121,6 +125,8 @@ export class PostMan {
 
   readonly state: BaseState;
   readonly functions: Record<string, (...args: any[]) => any>;
+  /** @internal The shared states in {@link state} (`SharedState.ts`). */
+  readonly shared: Map<string, AnySharedState>;
   readonly hosted: boolean;
   readonly transports: TransportScope;
   readonly ready: Promise<void>;
@@ -171,7 +177,17 @@ export class PostMan {
     this.transports = this.hosted
       ? postManTransportScope(this)
       : defaultTransportScope();
-    this.functions = { ...createDefaultActorFunctions(this), ...handlers };
+    this.shared = this.attachShared();
+    this.functions = {
+      ...createDefaultActorFunctions(this),
+      ...handlers,
+      ...(this.shared.size > 0
+        ? {
+          SHARED: (payload: SharedMessage, message: Message) =>
+            this.shared.get(payload?.key)?.receive(message.address.fm as ActorId, payload),
+        }
+        : {}),
+    };
     if (!this.hosted) {
       PostMan.primary = this;
       PostMan.worker.onmessage = (event: MessageEvent<Message>) => {
@@ -201,6 +217,29 @@ export class PostMan {
     }
     PostMan.installWorkerErrorGuards(actorState.name);
     this.ready.then(() => this.startKeepalive(), () => {});
+  }
+
+  /** Each `sharedState` in the actor's state, by the name of its field. */
+  private attachShared(): Map<string, AnySharedState> {
+    const found = new Map<string, AnySharedState>();
+    for (const [key, value] of Object.entries(this.state)) {
+      if (!(value instanceof SharedState)) continue;
+      value.attach(key, {
+        id: () => this.id,
+        post: (target, payload) => {
+          this.PostMessage({ target, type: "SHARED", payload });
+        },
+        now: () => Date.now(),
+        later: (ms, run) => {
+          const timer = setTimeout(run, ms);
+          if (typeof Deno !== "undefined") Deno.unrefTimer(timer as unknown as number);
+          return () => clearTimeout(timer);
+        },
+        warn: (text) => postmanLog.warning("shared state {text}", { text, actorId: this.id }),
+      });
+      found.set(key, value);
+    }
+    return found;
   }
 
   private startKeepalive(): void {

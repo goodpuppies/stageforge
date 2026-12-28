@@ -1,3 +1,4 @@
+import type { SharedSnapshot } from "./SharedState.ts";
 import type { PostMan } from "./PostMan.ts";
 import {
   type ActorId,
@@ -129,6 +130,7 @@ async function runShutdownHook(
     payload,
     InternalPostMan.state.id,
   );
+  for (const shared of postman.shared.values()) shared.stop();
   postman.stopKeepalive();
   postman.transports.dispose();
   if (closeWorker && !postman.hosted) {
@@ -273,15 +275,39 @@ export function createDefaultActorFunctions(postman: PostMan) {
     },
     SNAPSHOT: async (payload: unknown) => {
       const InternalPostMan = postman;
-      return await InternalPostMan.functions.__SNAPSHOT__?.(
-        payload,
-        InternalPostMan.state.id,
-      ) ?? null;
+      const own = async () =>
+        await InternalPostMan.functions.__SNAPSHOT__?.(
+          payload,
+          InternalPostMan.state.id,
+        ) ?? null;
+      if (postman.shared.size === 0) return await own();
+      const shared = Object.fromEntries(
+        [...postman.shared].map(([key, state]) => [key, state.snapshot()]),
+      );
+      return {
+        __shared: shared,
+        own: await own().catch((error) => {
+          postmanLog.error("__SNAPSHOT__ failed on {actorId}: {error}", {
+            actorId: InternalPostMan.state.id,
+            error,
+          });
+          return null;
+        }),
+      };
     },
     RESTORE: async (payload: unknown) => {
       const InternalPostMan = postman;
+      let own = payload;
+      if (payload && typeof payload === "object" && "__shared" in payload) {
+        const kept = payload as { __shared: Record<string, SharedSnapshot | null>; own: unknown };
+        for (const [key, snapshot] of Object.entries(kept.__shared)) {
+          if (snapshot) postman.shared.get(key)?.restore(snapshot);
+        }
+        own = kept.own;
+        if (own == null) return true;
+      }
       await InternalPostMan.functions.__RESTORE__?.(
-        payload,
+        own,
         InternalPostMan.state.id,
       );
       return true;

@@ -8,5 +8,14 @@ export * from "./lib/collectTransferables.ts";
 export * from "./lib/WebSocketWorker.ts";
 export * from "./lib/IPCWorker.ts";
 export * from "./lib/Transport.ts";
+export {
+  type Json,
+  SHARED_STATE_LIMIT,
+  type SharedChange,
+  type SharedPerson,
+  SharedState,
+  sharedState,
+  type SharedStateOptions,
+} from "./lib/SharedState.ts";
 export * from "./lib/Remote.ts";
 export * from "./lib/NativeStdioProxy.ts";
