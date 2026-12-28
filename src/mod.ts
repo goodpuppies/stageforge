@@ -12,6 +12,7 @@ export {
   type Json,
   SHARED_STATE_LIMIT,
   type SharedChange,
+  type SharedHold,
   type SharedPerson,
   SharedState,
   sharedState,

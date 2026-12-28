@@ -245,6 +245,8 @@ Deno.test("live: seen while it moves, a change once it stops, also when who move
   owner.is.live({ spot: 3 });
   world.run(20);
   assertEquals([a!.is.get().spot, b!.is.get().spot], [3, 3], "a does not hold on to its own");
+  assertEquals(a!.is.live({ spot: 9 }), false, "the owner is moving it");
+  world.run(400);
   // It gets to the owner only, from someone who then vanishes.
   a!.is.live({ spot: 4 });
   world.nodes.delete(a!.id);
@@ -277,6 +279,134 @@ Deno.test("an action does not wait for the next turn to send", () => {
     world.run(11);
     assertEquals(b!.is.get().points, i);
   }
+});
+
+Deno.test("one holds a field: whatever others do to it is refused, and they know who has it", async () => {
+  const world = new World();
+  const { owner, others: [a, b], all } = party(world, 2);
+  world.run(100);
+  const got = a!.is.hold("spot");
+  world.run(20);
+  assertEquals(await got, { ok: true });
+  for (const { is } of all) assertEquals(is.holder("spot")?.name, "Friend 0");
+  assertEquals([a!.is.holder("spot")!.me, b!.is.holder("spot")!.me], [true, false]);
+  assertEquals(b!.is.holder("color"), null);
+  assert(b!.is.holder("spot") === b!.is.holder("spot"), "the same object");
+  for (const { is } of [owner, b!]) {
+    assertEquals(is.set({ spot: 5 }), false);
+    assertEquals(is.live({ spot: 5 }), false);
+    const refused = await is.hold("color", "spot");
+    assert(!refused.ok && refused.holder?.name === "Friend 0");
+    assertEquals(is.holder("color"), null, "all or none");
+    is.release("spot");
+    is.release({ spot: 6 });
+    assertEquals(is.set({ color: "blue" }), true, "the rest is free");
+  }
+  world.run(100);
+  for (const { is } of all) assertEquals([is.get().spot, is.get().color], [0, "blue"]);
+  assertEquals(world.warnings, [], "it is no mistake to try");
+
+  assert(a!.is.live({ spot: 1 }));
+  assert(a!.is.set({ spot: 2 }));
+  world.run(30_000);
+  assertEquals(b!.is.holder("spot")?.name, "Friend 0", "for as long as they like");
+  a!.is.release({ spot: 3 });
+  world.run(20);
+  for (const { is } of all) assertEquals([is.get().spot, is.holder("spot")], [3, null]);
+  assert(b!.is.set({ spot: 4 }));
+  world.run(100);
+  assertEquals(owner.is.get().spot, 4);
+});
+
+Deno.test("two who take it at once: one has it, and the other hears who", async () => {
+  const world = new World();
+  const { owner, others: [a, b] } = party(world, 2);
+  world.run(100);
+  const both = [a!.is.hold("spot"), b!.is.hold("spot")];
+  b!.is.live({ spot: 8 });
+  assertEquals(b!.is.get().spot, 8, "it does not know better yet");
+  world.run(50);
+  const [one, two] = await Promise.all(both);
+  assertEquals(one, { ok: true });
+  assert(!two!.ok && two!.holder?.name === "Friend 0");
+  assertEquals([owner.is.get().spot, b!.is.get().spot], [0, 0]);
+  // Let go before the answer: nobody has it.
+  a!.is.release("spot");
+  world.run(100);
+  const late = b!.is.hold("spot");
+  b!.is.release("spot");
+  world.run(100);
+  await late;
+  assertEquals([owner.is.holder("spot"), b!.is.holder("spot")], [null, null]);
+});
+
+Deno.test("who moves something has it until it stops, and an action that touches it waits", () => {
+  const world = new World();
+  const { owner, others: [a, b], all } = party(world, 2);
+  world.run(100);
+  a!.is.live({ points: 1 });
+  world.run(20);
+  for (const { is } of all) assertEquals(is.holder("points")?.name, "Friend 0");
+  assertEquals(b!.is.do.reset(), false);
+  assertEquals(owner.is.do.add(1), false);
+  world.run(400);
+  for (const { is } of all) assertEquals([is.holder("points"), is.get().points], [null, 1]);
+  a!.is.live({ points: 2 });
+  a!.is.set({ points: 3 });
+  world.run(100);
+  assertEquals(b!.is.holder("points"), null, "a set puts it down at once");
+  assert(b!.is.do.add(4));
+  owner.is.live({ spot: 1 });
+  world.run(20);
+  assertEquals(b!.is.holder("spot")?.owner, true);
+  world.run(400);
+  for (const { is } of all) assertEquals([is.holder("spot"), is.get().points], [null, 7]);
+});
+
+Deno.test("who is gone, or is replaced, holds nothing; the owner's reload changes nothing", async () => {
+  const world = new World();
+  const { owner, others: [a, b] } = party(world, 2);
+  world.run(100);
+  const hold = async (node: Node) => {
+    const got = node.is.hold("spot");
+    world.run(20);
+    assert((await got).ok);
+  };
+  const who = () => b!.is.holder("spot")?.name ?? null;
+  await hold(a!);
+  owner.reload(900);
+  world.run(1000);
+  assertEquals(who(), "Friend 0");
+  world.run(3000);
+  assertEquals(who(), "Friend 0");
+  a!.is.live({ spot: 5 });
+  a!.reload(300);
+  world.run(600);
+  assertEquals([who(), b!.is.get().spot], [null, 5]);
+  await hold(a!);
+  a!.is.stop();
+  world.run(20);
+  assertEquals(who(), null);
+  a!.is.start({ owner: owner.id, name: "Friend 0" });
+  world.run(100);
+  await hold(a!);
+  a!.is.snapshot(); // It does nothing more.
+  a!.shared = null;
+  world.run(1000);
+  assertEquals(who(), "Friend 0");
+  world.run(700);
+  assertEquals(who(), null);
+  await hold(owner);
+  owner.reload(300);
+  world.run(1000);
+  assertEquals(who(), null);
+});
+
+Deno.test("allow decides who may hold what", async () => {
+  const world = new World();
+  const { others: [a] } = party(world, 1);
+  world.run(100);
+  assertEquals(await a!.is.hold("locked"), { ok: false, holder: null });
 });
 
 Deno.test("a live update that arrives after the change that ended it does not undo it", () => {
@@ -329,7 +459,6 @@ Deno.test("who is silent is gone, and comes back; who leaves is gone at once", (
   world.network = { ...GOOD, lost: 1 };
   world.run(11_000);
   assertEquals(names(), ["Ann"]);
-  assertEquals(owner.is.quietFor(b!.id), Infinity);
   assertEquals(kept!.connected, false);
   kept!.set({ color: "red" });
   b!.shared = kept;
@@ -431,12 +560,16 @@ function storm(seed: number) {
       asked.set(node.id, (asked.get(node.id) ?? 0) + 1);
       node.is.do.add(by);
     } else if (what < 0.7) node.is.set({ color: `${seed}-${step}` });
-    else if (what < 0.95) node.is.live({ spot: step });
+    else if (what < 0.85) node.is.live({ spot: step });
+    else if (what < 0.9) void node.is.hold("spot", "color");
+    else if (what < 0.95) node.is.release(world.rng() < 0.5 ? "spot" : { spot: step, color: "x" });
     else {
       (node.shared as unknown as { away: boolean }).away = true;
       node.reload(100 + world.rng() * 3000);
     }
   }
+  world.run(5000);
+  for (const { is } of all) is.release(["spot", "color"]);
   world.run(60_000);
   // On such a network someone can seem gone for a moment, also in this one.
   world.network = GOOD;
@@ -445,6 +578,7 @@ function storm(seed: number) {
   const where = `seed ${seed}`;
   assertEquals(state.points, points, where);
   assertEquals(state.last, Object.fromEntries(asked), where);
+  for (const { is } of all) assertEquals([is.holder("spot"), is.holder("color")], [null, null], where);
   for (const { is } of others) {
     assertEquals(is.get(), state, where);
     assertEquals(is.people.map(({ id }) => id), owner.is.people.map(({ id }) => id), where);

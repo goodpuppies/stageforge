@@ -185,10 +185,16 @@ several, told apart by the name of their field.
 | `shared.set({ color: "gold" })` | Changes fields. Shows here at once; the last one the owner hears wins |
 | `shared.do.add(2)` | Runs an action, for changes that depend on the old value. Counts exactly once |
 | `shared.live({ x })` | For what moves every frame: sent once, never confirmed, and made a change when it stops |
+| `await shared.hold("x")` | Tries to have a field to oneself: `{ ok: true }`, or `{ ok: false, holder }` |
+| `shared.release({ x: 3 })`, `holder("x")` | Lets go, with a final value; who has it |
 | `shared.send.cheer({ loud: true })` | An event: runs once for everyone, or gets lost |
-| `shared.people`, `me`, `isOwner`, `quietFor(id)` | Who has it, and how long the owner has not heard from one |
+| `shared.people`, `me`, `isOwner` | Who has it open |
 | `shared.now()` | The owner's clock, for "began 12 s ago" |
 | `shared.whenReady()`, `connected`, `settled()` | A copy has the state; hears the owner; has had its answers |
+
+While someone holds a field, whatever anyone else does to it is refused, the owner included. `set`, `live`
+and actions return `false` when that is known here already. `live` holds what it moves until it stops. A
+holder who is gone, or silent for 1.5 s, loses it.
 
 An action runs on the side that asks and again at the owner, so it must only use what it is given. A copy
 may skip versions: it goes straight to the newest. The state is plain JSON, 64 KB at most, sent whole on
