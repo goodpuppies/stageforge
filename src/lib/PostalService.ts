@@ -829,10 +829,10 @@ export class PostalService {
       if (!owner || owner === connection) return true;
       // Allow upgrading an actor learned on a discovery link onto a direct connection.
       if (owner.tier === "discovery" && connection.tier === "direct") return true;
-      // Allow the same authenticated direct peer (e.g. simultaneous-dial glare or reconnect).
+      // Allow the same authenticated peer on the same tier (reconnect, or both sides dialed at
+      // once: each then sends on the connection it opened, and would drop the other's messages).
       if (
-        owner.tier === "direct" &&
-        connection.tier === "direct" &&
+        owner.tier === connection.tier &&
         owner.peerId !== null &&
         owner.peerId === connection.peerId
       ) {
