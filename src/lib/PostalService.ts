@@ -873,6 +873,7 @@ export class PostalService {
 
   public functions: GenericActorFunctions = {
     REGISTER_HOSTED: (payload: { actorId: ActorId }, message: Message) => {
+      this.assertOpen("register a hosted actor");
       const hostActorId = message.address.fm;
       const host = PostalService.actors.get(hostActorId);
       if (!host || host.ownership === "external" || host.hostActorId) {
@@ -1103,6 +1104,31 @@ export class PostalService {
     workerKind?: WorkerKind,
     options?: { ownerActorId?: ActorId },
   ): Promise<ActorId> {
+    this.assertOpen(`create ${address}`);
+    const creation = this.create(address, base, actorId, workerKind, options);
+    this.creating.add(creation);
+    try {
+      return await creation;
+    } finally {
+      this.creating.delete(creation);
+    }
+  }
+
+  private closing = false;
+  /** Actors being created: not in `actors` yet, but their code may already run. */
+  private readonly creating = new Set<Promise<ActorId>>();
+
+  private assertOpen(action: string): void {
+    if (this.closing) throw new Error(`Cannot ${action}: this process is shutting down`);
+  }
+
+  private async create(
+    address: string,
+    base?: string | URL,
+    actorId?: ActorId,
+    workerKind?: WorkerKind,
+    options?: { ownerActorId?: ActorId },
+  ): Promise<ActorId> {
     postalLog.debug("creating actor {address}", { address, workerKind });
     // Resolve relative to Deno.cwd()
 
@@ -1260,6 +1286,7 @@ export class PostalService {
 
   /** {@link reload} (`module` null), or {@link replace} with rollback. */
   private async swap(actorId: ActorId, module: string | null): Promise<ActorInspectInfo> {
+    this.assertOpen(`reload ${actorId}`);
     const oldActor = PostalService.actors.get(actorId);
     if (oldActor?.hostActorId) throw new Error(`Reload the host of ${actorId}: ${oldActor.hostActorId}`);
     if (oldActor?.ownership === "external") {
@@ -1471,8 +1498,20 @@ export class PostalService {
   /**
    * Shuts every local actor down, newest first. Keeps going past failures and throws
    * them together at the end (unless `bestEffort`, which already swallows them).
+   *
+   * With `final`, for a process about to exit, hot reload stops and no actor can be created from
+   * here on. Actors already being created are waited for (up to `timeoutMs`), so they are shut
+   * down with the rest.
    */
-  async shutdownAll(options?: ActorShutdownOptions): Promise<void> {
+  async shutdownAll(options?: ActorShutdownOptions & { final?: boolean }): Promise<void> {
+    if (options?.final) {
+      this.closing = true;
+      this.hot?.stop();
+      await Promise.race([
+        Promise.allSettled([...this.creating]),
+        new Promise((resolve) => setTimeout(resolve, options.timeoutMs ?? 5_000)),
+      ]);
+    }
     const errors: unknown[] = [];
     for (const actorId of [...PostalService.actors.keys()].reverse()) {
       try {
