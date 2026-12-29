@@ -218,6 +218,20 @@ export class RemoteConnection {
     this.carrier.send(message);
   }
 
+  /**
+   * Whether `message` answers a request sent over this connection, which skips the policy and counts
+   * once. The other side knows the id of every request it gets, so the id alone proves nothing: the
+   * answer must be of the same type, from the actor that was asked, to the one that asked.
+   */
+  #takeReply(message: Message, callbackId: string): boolean {
+    const pending = this.#pendingCallbacks.get(callbackId);
+    if (
+      !pending || pending.type !== message.type || pending.to !== message.address.fm ||
+      pending.fm !== message.address.to
+    ) return false;
+    return this.#pendingCallbacks.delete(callbackId);
+  }
+
   #rejectPending(
     pending: { fm: ActorId; to: ActorId; type: string },
     reason: string,
@@ -286,13 +300,15 @@ export class RemoteConnection {
       return;
     }
     const colon = message.type.indexOf(":");
-    const isExpectedReply = colon > 0 && this.#pendingCallbacks.delete(message.type.slice(colon + 1));
+    const isExpectedReply = colon > 0 && this.#takeReply(message, message.type.slice(colon + 1));
     if (!isExpectedReply && this.host.allowRemoteMessage && !this.host.allowRemoteMessage(message, this)) {
       if (colon > 0) {
         const baseType = message.type.slice(0, colon);
         this.send({
           address: { fm: to as ActorId, to: from as ActorId },
           type: message.type,
+          // Without this `send` takes it for a request, whose "answer" would pass the policy.
+          reply: true,
           payload: {
             __actorError: {
               message: `remote message "${baseType}" rejected by policy`,
